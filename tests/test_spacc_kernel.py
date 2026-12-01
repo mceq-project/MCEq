@@ -91,7 +91,8 @@ def test_spacc_construction_releases_input_arrays(dtype):
 @pytest.mark.parametrize("per_lane", [False, True])
 def test_csr_apply_off_matches_scipy(dtype, K, threads, per_lane):
     """``int_off x + ri dec_off x`` against scipy: column chunks of 8, 4, 2, 1,
-    serial and threaded row blocks, a scalar ``ri`` or one per lane."""
+    serial and threaded row blocks, a scalar ``ri`` or one per lane, then
+    accumulated onto the first result."""
     import scipy.sparse as sp
 
     from MCEq.solvers.backends.accelerate import CsrApplyOff
@@ -110,5 +111,7 @@ def test_csr_apply_off_matches_scipy(dtype, K, threads, per_lane):
     f(x, out, np.asarray(ri, dtype=dtype) if per_lane else ri)
     x64 = x.astype(np.float64)
     ref = A @ x64 + (B @ x64) * ri
+    f(x, out, np.asarray(ri, dtype=dtype) if per_lane else ri, accumulate=True)
+    ref = 2 * ref
     rtol = 1e-12 if dtype is np.float64 else 1e-5
     np.testing.assert_allclose(out, ref, rtol=rtol, atol=rtol * np.abs(ref).max())

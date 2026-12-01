@@ -84,13 +84,13 @@ spacc.create_sparse_matrix_f32.argtypes = [
     POINTER(c_float),
 ]
 
-# csr_apply_off: out = A x + ri * (B x) on row-major (dim, K) buffers, CSR operands.
+# csr_apply_off: out = acc out + A x + ri * (B x) on row-major (dim, K) buffers.
 for _suffix, _fl in (("f64", c_double), ("f32", c_float)):
     _f = getattr(spacc, "csr_apply_off_" + _suffix)
     _f.restype = c_int
     _f.argtypes = [c_int, POINTER(c_int), c_int]
     _f.argtypes += [POINTER(c_longlong), POINTER(c_int), POINTER(_fl)] * 2
-    _f.argtypes += [POINTER(_fl), c_int, POINTER(_fl), POINTER(_fl), c_int]
+    _f.argtypes += [POINTER(_fl), c_int, c_int, POINTER(_fl), POINTER(_fl), c_int]
 
 # Initialize
 spacc.free_mstore()

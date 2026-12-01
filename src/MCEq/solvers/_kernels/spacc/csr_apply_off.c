@@ -1,9 +1,11 @@
 /* The off-diagonal product of the ETD2 step on the row-major (dim, K) state:
  *
- *     out[i, k] = sum_j A[i, j] x[j, k] + ri[k] sum_j B[i, j] x[j, k]
+ *     out[i, k] = acc out[i, k] + sum_j A[i, j] x[j, k]
+ *                               + ri[k] sum_j B[i, j] x[j, k]
  *
- * with A, B in CSR (int64 row pointers, int32 column indices). Both matrices
- * are read in one pass over the rows, so the decay part needs no buffer.
+ * with acc 0 or 1 and A, B in CSR (int64 row pointers, int32 column
+ * indices). Both matrices are read in one pass over the rows, so the decay
+ * part needs no buffer.
  * The columns are processed in chunks of 8, 4, 2 and 1 with the accumulators
  * in registers; the row blocks `blk` are taken dynamically by `nthr` workers
  * of a GCD apply (serial at nthr <= 1).
@@ -22,7 +24,7 @@
                                  const int64_t *ap, const int32_t *ai,             \
                                  const T *ax, const int64_t *bp,                   \
                                  const int32_t *bi, const T *bx, const T *ri,      \
-                                 int ri_step, const T *restrict x,                 \
+                                 int ri_step, int acc, const T *restrict x,        \
                                  T *restrict out)                                  \
     {                                                                              \
         T r[W];                                                                    \
@@ -47,7 +49,7 @@
             }                                                                      \
             T *o = out + (size_t)i * K + c0;                                       \
             for (int k = 0; k < W; ++k)                                            \
-                o[k] = s[k] + r[k] * t[k];                                         \
+                o[k] = (acc ? o[k] : 0) + (s[k] + r[k] * t[k]);                    \
         }                                                                          \
     }
 
@@ -55,7 +57,7 @@
 #define SINGLE(SUF, T)                                                            \
     static void single_##SUF(int r0, int r1, const int64_t *ap,                    \
                              const int32_t *ai, const T *ax, const int64_t *bp,    \
-                             const int32_t *bi, const T *bx, T ri,                 \
+                             const int32_t *bi, const T *bx, T ri, int acc,        \
                              const T *restrict x, T *restrict out)                 \
     {                                                                              \
         for (int i = r0; i < r1; ++i)                                              \
@@ -81,7 +83,7 @@
             }                                                                      \
             for (; p < f; ++p)                                                     \
                 t0 += bx[p] * x[bi[p]];                                            \
-            out[i] = ((s0 + s1) + (s2 + s3)) + ri * (t0 + t1);                     \
+            out[i] = (acc ? out[i] : 0) + (((s0 + s1) + (s2 + s3)) + ri * (t0 + t1)); \
         }                                                                          \
     }
 
@@ -95,40 +97,40 @@
     static void rows_##SUF(int r0, int r1, int K, const int64_t *ap,               \
                            const int32_t *ai, const T *ax, const int64_t *bp,      \
                            const int32_t *bi, const T *bx, const T *ri,            \
-                           int ri_step, const T *x, T *out)                        \
+                           int ri_step, int acc, const T *x, T *out)               \
     {                                                                              \
         if (K == 1)                                                                \
         {                                                                          \
-            single_##SUF(r0, r1, ap, ai, ax, bp, bi, bx, ri[0], x, out);           \
+            single_##SUF(r0, r1, ap, ai, ax, bp, bi, bx, ri[0], acc, x, out);           \
             return;                                                                \
         }                                                                          \
         int c = 0;                                                                 \
         for (; c + 8 <= K; c += 8)                                                 \
-            chunk8_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, x, out); \
+            chunk8_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out); \
         if (c + 4 <= K)                                                            \
         {                                                                          \
-            chunk4_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, x, out); \
+            chunk4_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out); \
             c += 4;                                                                \
         }                                                                          \
         if (c + 2 <= K)                                                            \
         {                                                                          \
-            chunk2_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, x, out); \
+            chunk2_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out); \
             c += 2;                                                                \
         }                                                                          \
         if (c < K)                                                                 \
-            chunk1_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, x, out); \
+            chunk1_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out); \
     }                                                                              \
                                                                                    \
     int csr_apply_off_##SUF(int nblk, const int *blk, int K, const int64_t *ap,    \
                             const int32_t *ai, const T *ax, const int64_t *bp,     \
                             const int32_t *bi, const T *bx, const T *ri,           \
-                            int ri_step, const T *x, T *out, int nthr)             \
+                            int ri_step, int acc, const T *x, T *out, int nthr)    \
     {                                                                              \
         if (nthr <= 1 || nblk <= 1)                                                \
         {                                                                          \
             for (int b = 0; b < nblk; ++b)                                         \
                 rows_##SUF(blk[b], blk[b + 1], K, ap, ai, ax, bp, bi, bx, ri,      \
-                           ri_step, x, out);                                       \
+                           ri_step, acc, x, out);                                       \
             return 0;                                                              \
         }                                                                          \
         __block atomic_int next = 0;                                               \
@@ -140,7 +142,7 @@
                          while ((b = atomic_fetch_add_explicit(                    \
                                      &next, 1, memory_order_relaxed)) < nblk)      \
                              rows_##SUF(blk[b], blk[b + 1], K, ap, ai, ax, bp, bi, \
-                                        bx, ri, ri_step, x, out);                  \
+                                        bx, ri, ri_step, acc, x, out);                  \
                        });                                                         \
         return 0;                                                                  \
     }

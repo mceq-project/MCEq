@@ -44,7 +44,8 @@ class SpaccApplyOff(CtypesApplyOff):
 
 class CsrApplyOff:
     """``out = int_off x + ri dec_off x`` in one pass of the ``csr_apply_off``
-    kernel over the C-contiguous ``(dim, K)`` buffers of the driver.
+    kernel over the C-contiguous ``(dim, K)`` buffers of the driver; with
+    ``accumulate`` the result is added to ``out``.
 
     Args:
       int_off, dec_off: scipy sparse matrices; cast to ``dtype`` once.
@@ -109,7 +110,7 @@ class CsrApplyOff:
             entry = self._ptrs[id(arr)] = (arr, arr.ctypes.data_as(self._ct))
         return entry[1]
 
-    def __call__(self, x, out, ri):
+    def __call__(self, x, out, ri, accumulate=False):
         if np.ndim(ri) == 0:
             self._ri[0] = ri
             step = 0
@@ -119,15 +120,38 @@ class CsrApplyOff:
         a = self._args
         self._fn(
             a[0], a[1], self.K, a[2], a[3], a[4], a[5], a[6], a[7],
-            self._ri_p, step, self._ptr(x), self._ptr(out), self.threads,
+            self._ri_p, step, int(accumulate), self._ptr(x), self._ptr(out),
+            self.threads,
         )  # fmt: skip
 
     def close(self):
         self._ptrs = {}
 
 
+class AccelerateBackend(HostBackend):
+    """:class:`HostBackend` with the loss band of a Legendre operator on the
+    CSR kernel as well."""
+
+    def bind(self, dim, K, per_lane, nsteps):
+        super().bind(dim, K, per_lane, nsteps)
+        if self.op.band_off is not None:
+            if self._band is None:
+                empty = sp.csr_matrix(self.op.band_off.shape)
+                self._band = CsrApplyOff(self.op.band_off, empty, self.dtype)
+            self._band.bind(dim, K, nsteps)
+
+    def apply_band(self, x, out):
+        """``out += band_off x``."""
+        self._band(x, out, 0.0, accumulate=True)
+
+    def close(self):
+        if self._band is not None:
+            self._band.close()
+        super().close()
+
+
 def accelerate_backend(op, dtype=np.float64):
     """Host backend on the multithreaded CSR kernel of the Accelerate
     extension (:class:`CsrApplyOff`)."""
     dtype = state_dtype(dtype)
-    return HostBackend(op, CsrApplyOff(op.int_off, op.dec_off, dtype), dtype)
+    return AccelerateBackend(op, CsrApplyOff(op.int_off, op.dec_off, dtype), dtype)
