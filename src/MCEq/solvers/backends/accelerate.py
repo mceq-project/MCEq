@@ -7,12 +7,13 @@ products in one multithreaded CSR kernel of the ``spacc`` extension;
 imported only when needed because it exists on macOS only.
 """
 
-from ctypes import POINTER, c_int, c_longlong
+from ctypes import POINTER, c_double, c_int, c_longlong
 
 import numpy as np
 import scipy.sparse as sp
 
 from MCEq import config
+from MCEq.solvers import numerics
 from MCEq.solvers.backends.host import (
     _C_SCALAR,
     CtypesApplyOff,
@@ -130,7 +131,27 @@ class CsrApplyOff:
 
 class AccelerateBackend(HostBackend):
     """:class:`HostBackend` with the loss band of a Legendre operator on the
-    CSR kernel as well."""
+    CSR kernel and the diagonal factors in the threaded C stage
+    ``etd2_diag_factors`` of the extension."""
+
+    def _diagonal_factors(self, h, ri, bufs):
+        from MCEq.solvers._kernels.spacc import spacc
+
+        d_int, d_dec = self.d_int, self.d_dec
+        eD = bufs["eD"]
+        K = eD.shape[1] if eD.ndim == 2 else 1
+        lane = np.empty((2, K))
+        lane[0], lane[1] = h, ri
+        p = POINTER(c_double)
+        arrays = [lane[0], lane[1], d_int, d_dec, eD, bufs["phi1"], bufs["phi2"]]
+        if not all(a.flags.c_contiguous and a.dtype == np.float64 for a in arrays):
+            super()._diagonal_factors(h, ri, bufs)
+            return
+        spacc.etd2_diag_factors(
+            eD.shape[0], K, int(d_int.ndim == 2), numerics._PHI1_SMALL,
+            numerics._PHI2_SMALL, *(a.ctypes.data_as(p) for a in arrays),
+            self._apply_off.threads,
+        )  # fmt: skip
 
     def bind(self, dim, K, per_lane, nsteps):
         super().bind(dim, K, per_lane, nsteps)

@@ -242,13 +242,18 @@ class HostBackend:
             np.copyto(dst, src)
         return self._factors
 
+    def _diagonal_factors(self, h, ri, bufs):
+        """:func:`~MCEq.solvers.numerics.diagonal_factors` of the operator's
+        diagonals into ``bufs``."""
+        diagonal_factors(h, ri, self.d_int, self.d_dec, bufs)
+
     def diag_factors(self, h, ri):
         """``eD, h phi1, h phi2`` of ``h (d_int + ri d_dec)`` in the state
         dtype, ``(dim,)`` or ``(dim, K)``; on the sec(theta) corner the
         factors of ``h lam_j D0_i``. ``h`` and ``ri`` come in fp64 and the
         evaluation runs there."""
         b = self._bufs
-        diagonal_factors(h, ri, self.d_int, self.d_dec, b)
+        self._diagonal_factors(h, ri, b)
         if self._corner is not None:
             c = self._corner
             diagonal_factors(h, ri, *self._corner_diag, c)

@@ -92,6 +92,11 @@ for _suffix, _fl in (("f64", c_double), ("f32", c_float)):
     _f.argtypes += [POINTER(c_longlong), POINTER(c_int), POINTER(_fl)] * 2
     _f.argtypes += [POINTER(_fl), c_int, c_int, POINTER(_fl), POINTER(_fl), c_int]
 
+# etd2_diag_factors: eD, h phi1, h phi2 of z = h (d_int + ri d_dec), fp64.
+spacc.etd2_diag_factors.restype = c_int
+spacc.etd2_diag_factors.argtypes = [c_int, c_int, c_int, c_double, c_double]
+spacc.etd2_diag_factors.argtypes += [POINTER(c_double)] * 7 + [c_int]
+
 # Initialize
 spacc.free_mstore()
 

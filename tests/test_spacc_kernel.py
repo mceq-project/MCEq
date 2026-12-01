@@ -115,3 +115,36 @@ def test_csr_apply_off_matches_scipy(dtype, K, threads, per_lane):
     ref = 2 * ref
     rtol = 1e-12 if dtype is np.float64 else 1e-5
     np.testing.assert_allclose(out, ref, rtol=rtol, atol=rtol * np.abs(ref).max())
+
+
+@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
+@pytest.mark.parametrize("shape", ["shared", "lanes", "lane_diagonals"])
+def test_c_diag_factors_match_numpy(shape):
+    """``etd2_diag_factors`` against :func:`MCEq.solvers.numerics.diagonal_factors`
+    across both Taylor branches, with a lane at ``h == 0``."""
+    from types import SimpleNamespace
+
+    from MCEq.solvers import numerics
+    from MCEq.solvers.backends.accelerate import AccelerateBackend
+
+    rng = np.random.default_rng(3)
+    dim, K = 5000, 7
+    mag = 10.0 ** rng.uniform(-8, 1, dim)
+    d_int, d_dec = -mag, -rng.uniform(0, 1, dim) * mag
+    if shape == "shared":
+        h, ri, bshape = 0.37, 1.3, (dim,)
+    else:
+        h, ri, bshape = rng.uniform(0, 5, K), rng.uniform(0.1, 3, K), (dim, K)
+        h[2] = 0.0
+        if shape == "lane_diagonals":
+            s = rng.uniform(0.5, 2, (dim, K))
+            d_int, d_dec = d_int[:, None] * s, d_dec[:, None] * s
+    ref = numerics.step_buffers(bshape)
+    numerics.diagonal_factors(h, ri, d_int, d_dec, ref)
+    be = AccelerateBackend.__new__(AccelerateBackend)
+    be.d_int, be.d_dec = d_int, d_dec
+    be._apply_off = SimpleNamespace(threads=4)
+    got = numerics.step_buffers(bshape)
+    be._diagonal_factors(h, ri, got)
+    for name in ("eD", "phi1", "phi2"):
+        np.testing.assert_allclose(got[name], ref[name], rtol=4e-16, atol=0)
