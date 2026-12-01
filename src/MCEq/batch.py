@@ -7,11 +7,22 @@ from time import time
 import numpy as np
 
 from MCEq import config
+from MCEq.config import detect
 from MCEq.geometry.cutoff import AZIMUTH_SAMPLES_DEG, get_cutoff_map
 from MCEq.initial_state import fill_nucleons
 from MCEq.misc import info
 from MCEq.operators import secant_table
 from MCEq.solvers import compile_carousel_schedule, schedule_lpt
+
+
+def _default_carousel_K(K):
+    """Pipeline width of :meth:`solve_batch` when none is given: the CPU kernel
+    of the Accelerate backend gains little from wider steps than 16 columns,
+    so narrower pipelines with refilled lanes waste fewer steps."""
+    kernel = detect.ALIASES.get(config.kernel_config.lower(), config.kernel_config)
+    if kernel == "accelerate_etd2":
+        return max(1, min(K // 2, 16))
+    return min(K, 128)
 
 __all__ = [
     "BatchSolver",
@@ -376,7 +387,8 @@ class BatchSolver:
           grid_var (str): only ``"X"`` is supported.
           dtype (np.float32 | np.float64 | None): precision of the state
             buffers, default as in :meth:`solve`.
-          carousel_K (int | None): pipeline width, default ``min(K, 128)``.
+          carousel_K (int | None): pipeline width, default ``min(K, 128)``;
+            ``min(K // 2, 16)`` on the Accelerate backend.
           path_workers (int): fork-pool size for building the paths; not with
             ``density_model`` conditions.
           X_start, eps, dX_max, dX_min, fd_span: path parameters as in :meth:`solve`.
@@ -494,9 +506,9 @@ class BatchSolver:
         else:
             if tangent is not None:
                 raise ValueError("solve_batch: tangent columns need one shared path")
-            K_pipe = max(
-                1, min(int(min(K, 128) if carousel_K is None else carousel_K), K)
-            )
+            if carousel_K is None:
+                carousel_K = _default_carousel_K(K)
+            K_pipe = max(1, min(int(carousel_K), K))
             slots, T = schedule_lpt(nsteps_per_col, K_pipe)
             dX_c, ri_c, phi_init, sched = compile_carousel_schedule(
                 paths, slots, T, phi0_mat.shape[0], phi0_mat
