@@ -342,6 +342,10 @@ class CorsikaAtmosphere(EarthsAtmosphere):
         """Density in g/cm**3 at the height ``h_cm`` in cm."""
         return self.corsika_acc.corsika_get_density(h_cm, *self._atm_param)
 
+    def _density_profile(self, h_vec):
+        """Density in g/cm**3 at the heights ``h_vec``, in one C call."""
+        return self.corsika_acc.corsika_get_density_vec(h_vec, *self._atm_param)
+
     def get_mass_overburden(self, h_cm):
         """Vertical mass overburden in g/cm**2 at the height ``h_cm`` in cm."""
         return self.corsika_acc.corsika_get_m_overburden(h_cm, *self._atm_param)

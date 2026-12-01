@@ -73,6 +73,19 @@ corsika_get_density(double h_cm, double *a,
 
     return res;
 }
+void
+#if _MSC_VER >= 1200
+__declspec(dllexport) 
+#endif
+corsika_get_density_vec(int n, const double *h_cm, double *rho, double *a,
+                        double *b, double *c, double *t, double *hl)
+{
+    /* corsika_get_density at the n heights h_cm, into rho. */
+    int i;
+    for (i = 0; i < n; ++i)
+        rho[i] = corsika_get_density(h_cm[i], a, b, c, t, hl);
+}
+
 double
 #if _MSC_VER >= 1200
 __declspec(dllexport) 
