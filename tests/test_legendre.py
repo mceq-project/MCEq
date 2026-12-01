@@ -155,16 +155,16 @@ def _quad_coupling(ell, lp, g, lo=0.0, points=None):
 @pytest.mark.parametrize("cap", [60.0, 75.0, 89.0])
 def test_path_elongation(cap):
     """``G`` against direct quadrature of ``P_l g P_l'`` with the kink at
-    ``mu_cap``, and its action on a polynomial."""
+    ``mu_min``, and its action on a polynomial."""
     l_max = 48
     g_mat = path_elongation(l_max, cap)
-    mu_cap = np.cos(np.radians(cap))
+    mu_min = np.cos(np.radians(cap))
 
     def g(mu):
-        return 1 / np.maximum(mu, mu_cap)
+        return 1 / np.maximum(mu, mu_min)
 
     for ell, lp in [(0, 0), (0, 1), (1, 0), (3, 9), (20, 21), (48, 48), (2, 48)]:
-        ref = _quad_coupling(ell, lp, g, lo=-1.0, points=[mu_cap])
+        ref = _quad_coupling(ell, lp, g, lo=-1.0, points=[mu_min])
         assert g_mat[ell, lp] == pytest.approx(ref, rel=1e-9, abs=1e-11)
     x, w = np.polynomial.legendre.leggauss(64)
 
@@ -174,7 +174,7 @@ def test_path_elongation(cap):
     a = moments(x, np.arange(l_max + 1), w * f(x))
     ref = [
         quad(lambda mu, ell=ell: sp.eval_legendre(ell, mu) * g(mu) * f(mu), -1, 1,
-             points=[mu_cap], limit=400)[0]
+             points=[mu_min], limit=400)[0]
         for ell in range(l_max + 1)
     ]  # fmt: skip
     np.testing.assert_allclose(g_mat @ a, ref, atol=1e-10)
@@ -236,7 +236,7 @@ def test_wide_secant_coupling_on_narrow_cones():
     "cap", [0.0, 0.5, 1.0, 5.0, 7.4, 7.5, 7.7, 20.0, 45.0, 50.0, 75.0, 89.0]
 )
 def test_wide_secant_eigenbasis(cap):
-    """``S_P = I + T_PP`` has eigenvalues near ``1/mu_cap`` ~60-fold. At caps
+    """``S_P = I + T_PP`` has eigenvalues near ``1/mu_min`` ~60-fold. At caps
     7.4-7.8 deg the cluster splits into conjugate pairs ``a ± ib`` with
     ``b/a`` up to 2.4e-7; the real basis keeps their 2x2 rotation, and the
     spread of a cluster, off the diagonal and stays well conditioned, down to
@@ -250,8 +250,8 @@ def test_wide_secant_eigenbasis(cap):
     assert np.abs(rest).max() < _CLUSTER_RTOL * lam.max()
     if cap == 7.5:
         assert np.abs(rest).max() > 1e-8  # a split pair is present
-    # g lies in [1, 1/mu_cap]; truncated to the dense block, the spectrum
-    # overshoots 1/mu_cap by 0.4 % at most (cap 20 deg).
+    # g lies in [1, 1/mu_min]; truncated to the dense block, the spectrum
+    # overshoots 1/mu_min by 0.4 % at most (cap 20 deg).
     assert 1 - 1e-9 < lam.min() <= lam.max() < 1.005 / np.cos(np.radians(cap))
     if cap == 0.0:
         assert np.abs(ops["T_P"]).max() < 1e-7
@@ -259,7 +259,7 @@ def test_wide_secant_eigenbasis(cap):
 
 @pytest.mark.parametrize("cap", [7.5, 75.0])
 def test_secant_basis_independent_of_blas_threads(cap):
-    """The degenerate cluster at ``1/mu_cap`` (33 of 65 modes at 75 deg) and
+    """The degenerate cluster at ``1/mu_min`` (33 of 65 modes at 75 deg) and
     the conjugate pairs at 7.5 deg get a canonical basis: one and four BLAS
     threads give the same ``V`` to round-off. LAPACK's own eigenvectors
     differed by O(1), which moved 2D solutions by up to 2 %."""

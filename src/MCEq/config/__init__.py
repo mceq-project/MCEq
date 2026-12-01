@@ -327,11 +327,11 @@ em_multiple_scattering = True
 #: "auto" (default) and True apply it on every solve with a 2D database, and
 #: on 1D databases through :data:`secant_1d_table`; False: off.
 secant_theta_transport = "auto"
-#: angle (deg) at which the sec(theta) elongation is clamped:
-#: g(theta) = min(sec theta, sec cap). Raise toward 90 for more
+#: angle theta_max (deg) at which the sec(theta) elongation is clamped:
+#: g(theta) = min(sec theta, sec theta_max). Raise toward 90 for more
 #: elongation at wide angles at the price of a worse-conditioned
 #: coupling operator; 0 switches the elongation off. Valid range [0, 90).
-secant_theta_cap_deg = 75.0
+secant_theta_max_deg = 75.0
 #: Legendre 2D databases only: remove produced particles moving backward
 #: (no albedo) with :func:`MCEq.operators.legendre.backward_removal`. Off
 #: transports them as if they moved downward at the cap angle.
@@ -428,6 +428,14 @@ _LAZY = {
 
 
 def __getattr__(name):
+    if name == "secant_theta_cap_deg":
+        warnings.warn(
+            "config.secant_theta_cap_deg is deprecated; use "
+            "config.secant_theta_max_deg.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return secant_theta_max_deg
     probe = _LAZY.get(name)
     if probe is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -546,20 +554,31 @@ class MCEqConfigCompatibility(dict):
 config = MCEqConfigCompatibility(globals())
 
 
-def secant_theta_cap():
-    """Validated float value of :data:`secant_theta_cap_deg`.
+def secant_theta_max():
+    """Validated float value of :data:`secant_theta_max_deg`.
 
-    The cap is defined relative to the shower axis (like the angular
+    The angle is defined relative to the shower axis (like the angular
     modes themselves) and must lie in [0, 90): sec(theta) diverges at
-    90 deg (see :mod:`MCEq.operators.secant`).
+    90 deg (see :mod:`MCEq.operators.secant`). A value assigned to the
+    deprecated name ``secant_theta_cap_deg`` is moved to
+    :data:`secant_theta_max_deg` with a ``DeprecationWarning``.
     """
-    cap = float(secant_theta_cap_deg)
-    if not 0.0 <= cap < 90.0:
+    global secant_theta_max_deg
+    if "secant_theta_cap_deg" in globals():
+        warnings.warn(
+            "config.secant_theta_cap_deg is deprecated; use "
+            "config.secant_theta_max_deg.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        secant_theta_max_deg = globals().pop("secant_theta_cap_deg")
+    theta_max = float(secant_theta_max_deg)
+    if not 0.0 <= theta_max < 90.0:
         raise ValueError(
-            f"config.secant_theta_cap_deg = {cap:g} is outside the "
+            f"config.secant_theta_max_deg = {theta_max:g} is outside the "
             "supported range [0, 90)."
         )
-    return cap
+    return theta_max
 
 
 def secant_enabled(is_2d):
