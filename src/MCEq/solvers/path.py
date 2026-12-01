@@ -1,5 +1,7 @@
 """The non-uniform integration path of the ETD2 step loop and its stiffness caps."""
 
+from math import log
+
 import numpy as np
 import scipy.sparse as sp
 
@@ -72,6 +74,9 @@ def etd2_nonuniform_path(
         raise ValueError("ETD2 dX_min must not exceed dX_max")
 
     ri = density_model.r_X2rho
+    # a scalar form for the step loop, where the spline call overhead dominates
+    ri_scalar = getattr(density_model, "r_X2rho_scalar", None)
+    ri_scalar = ri_scalar() if ri_scalar is not None else ri
     max_X = density_model.max_X
     n_int = int(np.size(int_grid)) if int_grid is not None else 0
 
@@ -87,7 +92,7 @@ def etd2_nonuniform_path(
     X = float(X_start)
     step = 0
     while X < max_X:
-        rate = abs(np.log(float(ri(X + fd_span))) - np.log(float(ri(X)))) / fd_span
+        rate = abs(log(float(ri_scalar(X + fd_span))) - log(float(ri_scalar(X)))) / fd_span
         h = min(dX_max, eps / rate) if rate > 0 else dX_max
         h = max(h, dX_min)
         h = min(h, max_X - X)
@@ -149,17 +154,18 @@ def etd2_nonuniform_path(
     if not use_cum:
         from scipy.integrate import quad
 
-    for i in range(len(dXs)):
-        # A zero-length step occurs when ``int_grid`` requests a snapshot
-        # at X_start: the truncation drives the first dX to 0 and the kernel
-        # records the initial state. Point-sample ri there to avoid /0.
-        if dXs[i] == 0.0:
-            rho_inv[i] = float(ri(Xs[i]))
-        elif use_cum:
-            a = Xs[i]
-            b = a + dXs[i]
-            rho_inv[i] = float(cum_spline(b) - cum_spline(a)) / dXs[i]
-        else:
+    # A zero-length step occurs when ``int_grid`` requests a snapshot at
+    # X_start: the truncation drives the first dX to 0 and the kernel records
+    # the initial state. Point-sample ri there to avoid /0.
+    zero = dXs == 0.0
+    for i in np.flatnonzero(zero):
+        rho_inv[i] = float(ri(Xs[i]))
+    nz = ~zero
+    if use_cum:
+        a = Xs[nz]
+        rho_inv[nz] = (cum_spline(a + dXs[nz]) - cum_spline(a)) / dXs[nz]
+    else:
+        for i in np.flatnonzero(nz):
             rho_inv[i] = (
                 quad(ri, Xs[i], Xs[i] + dXs[i], limit=50, epsrel=1e-6)[0] / dXs[i]
             )
