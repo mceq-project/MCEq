@@ -82,3 +82,33 @@ def test_spacc_construction_releases_input_arrays(dtype):
     finally:
         handle.close()
     np.testing.assert_array_equal(out, [4, 2, 9])
+
+
+@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("K", [1, 3, 8, 15, 70])
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("per_lane", [False, True])
+def test_csr_apply_off_matches_scipy(dtype, K, threads, per_lane):
+    """``int_off x + ri dec_off x`` against scipy: column chunks of 8, 4, 2, 1,
+    serial and threaded row blocks, a scalar ``ri`` or one per lane."""
+    import scipy.sparse as sp
+
+    from MCEq.solvers.backends.accelerate import CsrApplyOff
+
+    rng = np.random.default_rng(7)
+    dim = 300
+    A = sp.random(dim, dim, density=0.05, random_state=1, format="csr")
+    B = sp.random(dim, dim, density=0.02, random_state=2, format="lil")
+    B[5] = 0.0  # an empty row
+    B = B.tocsr()
+    x = rng.uniform(-1, 1, (dim, K)).astype(dtype)
+    ri = rng.uniform(0.5, 2, K) if per_lane else 0.7
+    out = np.full((dim, K), np.nan, dtype=dtype)
+    f = CsrApplyOff(A, B, dtype=dtype, threads=threads)
+    f.bind(dim, K, 1)
+    f(x, out, np.asarray(ri, dtype=dtype) if per_lane else ri)
+    x64 = x.astype(np.float64)
+    ref = A @ x64 + (B @ x64) * ri
+    rtol = 1e-12 if dtype is np.float64 else 1e-5
+    np.testing.assert_allclose(out, ref, rtol=rtol, atol=rtol * np.abs(ref).max())

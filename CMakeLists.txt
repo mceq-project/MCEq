@@ -46,7 +46,8 @@ install(TARGETS _libetd2_kernels DESTINATION ${INSTALL_DIR}/solvers/_kernels/etd
 
 if(APPLE)
   # –– declare and name the extension with the correct SOABI suffix
-  python_add_library(_libspacc MODULE src/MCEq/solvers/_kernels/spacc/spacc.c WITH_SOABI)
+  python_add_library(_libspacc MODULE src/MCEq/solvers/_kernels/spacc/spacc.c
+                     src/MCEq/solvers/_kernels/spacc/csr_apply_off.c WITH_SOABI)
   target_link_libraries(_libspacc PRIVATE "-framework Accelerate")
 
   # Install beside the ctypes loader in the solvers kernel package.
