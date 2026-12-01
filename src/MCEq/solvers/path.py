@@ -1,5 +1,8 @@
 """The non-uniform integration path of the ETD2 step loop and its stiffness caps."""
 
+from bisect import bisect_right
+from math import log
+
 import numpy as np
 import scipy.sparse as sp
 
@@ -72,6 +75,7 @@ def etd2_nonuniform_path(
         raise ValueError("ETD2 dX_min must not exceed dX_max")
 
     ri = density_model.r_X2rho
+    ri_scalar = _scalar_inverse_density(density_model) or ri
     max_X = density_model.max_X
     n_int = int(np.size(int_grid)) if int_grid is not None else 0
 
@@ -87,7 +91,7 @@ def etd2_nonuniform_path(
     X = float(X_start)
     step = 0
     while X < max_X:
-        rate = abs(np.log(float(ri(X + fd_span))) - np.log(float(ri(X)))) / fd_span
+        rate = abs(log(ri_scalar(X + fd_span)) - log(ri_scalar(X))) / fd_span
         h = min(dX_max, eps / rate) if rate > 0 else dX_max
         h = max(h, dX_min)
         h = min(h, max_X - X)
@@ -149,21 +153,56 @@ def etd2_nonuniform_path(
     if not use_cum:
         from scipy.integrate import quad
 
-    for i in range(len(dXs)):
-        # A zero-length step occurs when ``int_grid`` requests a snapshot
-        # at X_start: the truncation drives the first dX to 0 and the kernel
-        # records the initial state. Point-sample ri there to avoid /0.
-        if dXs[i] == 0.0:
-            rho_inv[i] = float(ri(Xs[i]))
-        elif use_cum:
-            a = Xs[i]
-            b = a + dXs[i]
-            rho_inv[i] = float(cum_spline(b) - cum_spline(a)) / dXs[i]
-        else:
+    # A zero-length step occurs when ``int_grid`` requests a snapshot at
+    # X_start: the truncation drives the first dX to 0 and the kernel records
+    # the initial state. Point-sample ri there to avoid /0.
+    zero = dXs == 0.0
+    if use_cum:
+        pos = ~zero
+        a = Xs[pos]
+        rho_inv[pos] = (cum_spline(a + dXs[pos]) - cum_spline(a)) / dXs[pos]
+    else:
+        for i in np.flatnonzero(~zero):
             rho_inv[i] = (
                 quad(ri, Xs[i], Xs[i] + dXs[i], limit=50, epsrel=1e-6)[0] / dXs[i]
             )
+    for i in np.flatnonzero(zero):
+        rho_inv[i] = float(ri(Xs[i]))
     return len(dXs), dXs, rho_inv, grid_idcs
+
+
+def _scalar_inverse_density(density_model):
+    """Scalar ``X -> 1/rho`` for :class:`EarthsAtmosphere` models: FITPACK's
+    ``splev`` evaluation of the density spline (de Boor recurrence in the same
+    operation order, so bit-identical to ``r_X2rho``) on plain floats, without
+    the per-call array overhead. None for other models."""
+    from MCEq.geometry.density_profiles import EarthsAtmosphere
+
+    if type(density_model).r_X2rho is not EarthsAtmosphere.r_X2rho:
+        return None
+    t, c, k = density_model.s_X2rho._eval_args
+    t, c = t.tolist(), c.tolist()
+    # Interval index range of splev; outside it the end pieces extrapolate.
+    m_lo, m_hi = k, len(t) - k - 2
+
+    def r_X2rho(X):
+        m = min(max(bisect_right(t, X) - 1, m_lo), m_hi)
+        h = [1.0] + [0.0] * k
+        for j in range(1, k + 1):
+            hh = h[:j]
+            h[0] = 0.0
+            for i in range(j):
+                li = m + i + 1
+                lj = li - j
+                f = hh[i] / (t[li] - t[lj])
+                h[i] = h[i] + f * (t[li] - X)
+                h[i + 1] = f * (X - t[lj])
+        rho = 0.0
+        for j in range(k + 1):
+            rho = rho + c[m - k + j] * h[j]
+        return 1.0 / rho
+
+    return r_X2rho
 
 
 def em_cascade_dx_cap(step_scale):

@@ -2612,3 +2612,18 @@ def test_solve_fullsky_returns_the_pixel_index_on_request(mceq_sib21):
     assert index.tolist() == [[i, j] for i in range(2) for j in range(3)]
     assert index is res.pixel_index
     assert res.sol.shape[1] == 6
+
+
+def test_scalar_inverse_density_is_bit_identical():
+    """The path loop's scalar 1/rho equals r_X2rho bit for bit, extrapolation
+    and knots included."""
+    from MCEq.geometry.density_profiles import CorsikaAtmosphere
+    from MCEq.solvers.path import _scalar_inverse_density
+
+    atm = CorsikaAtmosphere("USStd", None)
+    for theta in (0.0, 60.0, 85.0):
+        atm.set_theta(theta)
+        ri = _scalar_inverse_density(atm)
+        X = np.r_[-0.5, 0.0, atm.s_X2rho.get_knots(), atm.max_X + 1.0]
+        X = np.r_[X, np.random.default_rng(3).uniform(0, atm.max_X, 2000)]
+        assert np.array_equal([ri(float(x)) for x in X], atm.r_X2rho(X))

@@ -2,6 +2,7 @@
 
 import warnings
 from abc import ABCMeta, abstractmethod
+from ctypes import c_double
 from os.path import join
 from time import time
 
@@ -315,6 +316,15 @@ class CorsikaAtmosphere(EarthsAtmosphere):
     def get_density(self, h_cm):
         """Density in g/cm**3 at the height ``h_cm`` in cm."""
         return self.corsika_acc.corsika_get_density(h_cm, *self._atm_param)
+
+    def _density_profile(self, h_vec):
+        """Density in g/cm**3 at the heights ``h_vec``; the parameter pointers
+        are converted once instead of per height."""
+        params = [np.ascontiguousarray(p) for p in self._atm_param]
+        ptrs = [p.ctypes._as_parameter_ for p in params]
+        func = self.corsika_acc.corsika_acc.corsika_get_density
+        rho = [func(c_double(h), *ptrs) for h in np.ravel(h_vec)]
+        return np.reshape(rho, np.shape(h_vec))
 
     def get_mass_overburden(self, h_cm):
         """Vertical mass overburden in g/cm**2 at the height ``h_cm`` in cm."""

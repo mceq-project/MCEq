@@ -706,3 +706,12 @@ def test_star_import_keeps_the_v14_names():
         "get_atmosphere_parameters",
     ):
         assert name in namespace
+
+
+def test_corsika_density_profile_matches_get_density():
+    """The batched CORSIKA sampler returns exactly the scalar densities."""
+    from MCEq.geometry.density_profiles import CorsikaAtmosphere
+
+    atm = CorsikaAtmosphere("SouthPole", "December")
+    h = np.r_[-1e4, np.linspace(0, 1.2e7, 501)]
+    assert np.array_equal(atm._density_profile(h), [atm.get_density(x) for x in h])
