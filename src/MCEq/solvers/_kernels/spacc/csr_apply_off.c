@@ -7,7 +7,8 @@
  * indices). Both matrices are read in one pass over the rows, so the decay
  * part needs no buffer.
  * The columns are processed in chunks of 8, 4, 2 and 1 with the accumulators
- * in registers; the row blocks `blk` are taken dynamically by `nthr` workers
+ * in registers, U nonzeros at a time into separate partial sums so that each
+ * row has about four independent FMA chains; the row blocks `blk` are taken dynamically by `nthr` workers
  * of a GCD apply (serial at nthr <= 1).
  *
  * This code is part of MCEq https://github.com/mceq-project/MCEq licensed
@@ -19,7 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CHUNK(SUF, T, W)                                                          \
+#define CHUNK(SUF, T, W, U)                                                       \
     static void chunk##W##_##SUF(int r0, int r1, int K, int c0,                    \
                                  const int64_t *ap, const int32_t *ai,             \
                                  const T *ax, const int64_t *bp,                   \
@@ -32,24 +33,47 @@
             r[k] = ri[(c0 + k) * ri_step];                                         \
         for (int i = r0; i < r1; ++i)                                              \
         {                                                                          \
-            T s[W] = {0}, t[W] = {0};                                              \
-            for (int64_t p = ap[i]; p < ap[i + 1]; ++p)                            \
+            T s[U][W] = {{0}}, t[U][W] = {{0}};                                    \
+            int64_t p = ap[i];                                                     \
+            for (; p + U <= ap[i + 1]; p += U)                                     \
+                for (int u = 0; u < U; ++u)                                        \
+                {                                                                  \
+                    const T v = ax[p + u];                                         \
+                    const T *xr = x + (size_t)ai[p + u] * K + c0;                  \
+                    for (int k = 0; k < W; ++k)                                    \
+                        s[u][k] += v * xr[k];                                      \
+                }                                                                  \
+            for (; p < ap[i + 1]; ++p)                                             \
             {                                                                      \
                 const T v = ax[p];                                                 \
                 const T *xr = x + (size_t)ai[p] * K + c0;                          \
                 for (int k = 0; k < W; ++k)                                        \
-                    s[k] += v * xr[k];                                             \
+                    s[0][k] += v * xr[k];                                          \
             }                                                                      \
-            for (int64_t p = bp[i]; p < bp[i + 1]; ++p)                            \
+            for (p = bp[i]; p + U <= bp[i + 1]; p += U)                            \
+                for (int u = 0; u < U; ++u)                                        \
+                {                                                                  \
+                    const T v = bx[p + u];                                         \
+                    const T *xr = x + (size_t)bi[p + u] * K + c0;                  \
+                    for (int k = 0; k < W; ++k)                                    \
+                        t[u][k] += v * xr[k];                                      \
+                }                                                                  \
+            for (; p < bp[i + 1]; ++p)                                             \
             {                                                                      \
                 const T v = bx[p];                                                 \
                 const T *xr = x + (size_t)bi[p] * K + c0;                          \
                 for (int k = 0; k < W; ++k)                                        \
-                    t[k] += v * xr[k];                                             \
+                    t[0][k] += v * xr[k];                                          \
             }                                                                      \
+            for (int u = 1; u < U; ++u)                                            \
+                for (int k = 0; k < W; ++k)                                        \
+                {                                                                  \
+                    s[0][k] += s[u][k];                                            \
+                    t[0][k] += t[u][k];                                            \
+                }                                                                  \
             T *o = out + (size_t)i * K + c0;                                       \
             for (int k = 0; k < W; ++k)                                            \
-                o[k] = (acc ? o[k] : 0) + (s[k] + r[k] * t[k]);                    \
+                o[k] = (acc ? o[k] : 0) + (s[0][k] + r[k] * t[0][k]);              \
         }                                                                          \
     }
 
@@ -87,11 +111,11 @@
         }                                                                          \
     }
 
-#define APPLY_OFF(SUF, T)                                                         \
-    CHUNK(SUF, T, 8)                                                               \
-    CHUNK(SUF, T, 4)                                                               \
-    CHUNK(SUF, T, 2)                                                               \
-    CHUNK(SUF, T, 1)                                                               \
+#define APPLY_OFF(SUF, T, U8, U4)                                                 \
+    CHUNK(SUF, T, 8, U8)                                                           \
+    CHUNK(SUF, T, 4, U4)                                                           \
+    CHUNK(SUF, T, 2, 4)                                                            \
+    CHUNK(SUF, T, 1, 4)                                                            \
     SINGLE(SUF, T)                                                                 \
                                                                                    \
     static void rows_##SUF(int r0, int r1, int K, const int64_t *ap,               \
@@ -147,5 +171,6 @@
         return 0;                                                                  \
     }
 
-APPLY_OFF(f64, double)
-APPLY_OFF(f32, float)
+/* 128-bit vectors: 2 doubles or 4 floats */
+APPLY_OFF(f64, double, 1, 2)
+APPLY_OFF(f32, float, 2, 4)
