@@ -230,10 +230,24 @@ def test_tangent_columns_are_derivatives(n_k, groups):
     np.testing.assert_allclose(out[:, :, 2], passive_only, rtol=1e-9)
 
 
+@pytest.mark.parametrize("n_k", [1, 3])
+def test_host_sweep_is_thread_independent(monkeypatch, n_k):
+    """The host sweep gives the same bits on 1 and 8 workers, for 1 and 20 columns."""
+    op, e_tot = _cascade(n_k)
+    sweep = ImexStepper(op, e_tot).sweep
+    sweep.prepare(GAMMA * 3.0, 0.1)
+    for K in (1, 20):
+        b = np.random.default_rng(0).random((n_k, 2 * N_BINS, K))
+        monkeypatch.setattr(config, "threads", 1)
+        one = sweep.solve(b)
+        monkeypatch.setattr(config, "threads", 8)
+        np.testing.assert_array_equal(sweep.solve(b), one)
+
+
 @pytest.mark.skipif(not config.has_cuda, reason="CuPy not available")
 @pytest.mark.parametrize("n_k", [1, 3])
-def test_cuda_kernel_matches_array_sweep(n_k):
-    """The fp64 kernel is the array sweep to round-off; the default fp32 kernel to fp32 precision."""
+def test_cuda_kernel_matches_host_sweep(n_k):
+    """The fp64 kernel is the host sweep to round-off; the default fp32 kernel to fp32 precision."""
     import cupy as cp
 
     from MCEq.solvers.backends.imex_cuda import CudaLevelKernel

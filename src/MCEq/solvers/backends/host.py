@@ -111,6 +111,19 @@ class CsrApplyOff:
         return entry[1]
 
     def __call__(self, x, out, ri, accumulate=False):
+        self._run(self._ptr(x), self._ptr(out), ri, accumulate)
+
+    def product(self, x, ri=0.0):
+        """``int_off x + ri dec_off x`` of a ``(dim, K)`` array ``x`` (scalar
+        ``ri``) as a new array; the pointers are not memoized."""
+        x = np.ascontiguousarray(x, dtype=self.dtype)
+        if getattr(self, "K", None) != x.shape[1]:
+            self.bind(x.shape[0], x.shape[1], 0)
+        out = np.empty_like(x)
+        self._run(x.ctypes.data_as(self._ct), out.ctypes.data_as(self._ct), ri, False)
+        return out
+
+    def _run(self, x_p, out_p, ri, accumulate):
         per_lane = np.ndim(ri) > 0
         if per_lane:
             np.copyto(self._ri, ri)
@@ -125,8 +138,8 @@ class CsrApplyOff:
             self._ri_p,
             int(per_lane),
             int(accumulate),
-            self._ptr(x),
-            self._ptr(out),
+            x_p,
+            out_p,
             self.threads,
         )
 

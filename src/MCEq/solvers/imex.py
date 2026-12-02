@@ -93,6 +93,16 @@ class ImexOperator:
             name: csr(getattr(self, name))
             for name in ("int_imp", "int_exp", "dec_off", "band_off")
         }
+        self._host = None
+        if xp is np:  # the threaded CSR kernel of the ETD2 extension
+            from MCEq.solvers.backends.host import CsrApplyOff
+
+            empty = sp.csr_matrix(int_m.shape)
+            self._host = {
+                "implicit": CsrApplyOff(self.int_imp, self.dec_off),
+                "int_exp": CsrApplyOff(self.int_exp, empty),
+                "band_off": CsrApplyOff(self.band_off, empty),
+            }
 
         self.mix = None if mix is None else asarray(mix)
         self.T_P, self.low = None, None
@@ -116,9 +126,16 @@ class ImexOperator:
             y[:n_D] = self.xp.tensordot(self.mix, y[:n_D], axes=1)
         return y
 
-    def _apply(self, name, xs):
+    def _apply(self, name, xs, ri=0.0):
+        """``name`` applied to ``xs``; ``"implicit"`` is ``int_imp + ri dec_off``."""
         flat = xs.reshape(self.n_k * self.N, -1)
-        return (self._dev[name] @ flat).reshape(xs.shape)
+        if self._host is not None:
+            return self._host[name].product(flat, ri).reshape(xs.shape)
+        if name == "implicit":
+            out = self._dev["int_imp"] @ flat + ri * (self._dev["dec_off"] @ flat)
+        else:
+            out = self._dev[name] @ flat
+        return out.reshape(xs.shape)
 
     @staticmethod
     def _diagonal(d, xs):
@@ -128,7 +145,7 @@ class ImexOperator:
     def implicit(self, x, ri):
         """``F_imp(x)`` at inverse density ``ri``."""
         xs = self.coupled(x)
-        produced = self._apply("int_imp", xs) + ri * self._apply("dec_off", xs)
+        produced = self._apply("implicit", xs, ri)
         return (
             self._diagonal(self.d_int + ri * self.d_dec, xs)
             + self._mixed(produced)
@@ -215,7 +232,9 @@ class LevelSweep:
     topological order, with the states inside a component in descending total energy. The entries inside a
     component that go up in that order are left out; the rest is lower block-triangular. States are grouped into
     levels (longest path in the graph) that are solved together: each state is one block over the modes,
-    diagonal outside the sec(theta) corner and dense ``n_P x n_P`` inside it.
+    diagonal outside the sec(theta) corner and dense ``n_P x n_P`` inside it. The sweep runs in a compiled
+    kernel: :class:`~MCEq.solvers.backends.imex_host.HostLevelKernel` or, on CuPy operators,
+    :class:`~MCEq.solvers.backends.imex_cuda.CudaLevelKernel`.
 
     Args:
       op: an :class:`ImexOperator`.
@@ -224,7 +243,7 @@ class LevelSweep:
 
     def __init__(self, op, e_tot):
         self.op, self.xp = op, op.xp
-        asarray, csr = _device(self.xp)
+        asarray = _device(self.xp)[0]
         N = op.N
         rows, cols, (va, vd) = op.state_parts("int_imp", "dec_off")
         b_rows, b_cols, (vb,) = op.state_parts("band_off")
@@ -259,18 +278,10 @@ class LevelSweep:
             low[op.low] = True
             in_corner = low[self.perm]
             self.corner = np.flatnonzero(in_corner)
-            slot = np.full(N, -1)
-            slot[self.corner] = np.arange(len(self.corner))
-            self._corner_slices = []
-            for a, b in self.levels:
-                local = np.flatnonzero(in_corner[a:b])
-                self._corner_slices.append(
-                    (asarray(local), asarray(slot[a + local])) if len(local) else None
-                )
-        self._prepared = None
-        self._kernel = self._slices = None
         if self.xp is np:
-            self._slices = [self._level_slices(a, b, csr) for a, b in self.levels]
+            from MCEq.solvers.backends.imex_host import HostLevelKernel
+
+            self._kernel = HostLevelKernel(self)
         else:
             from MCEq.solvers.backends.imex_cuda import CudaLevelKernel
 
@@ -303,29 +314,6 @@ class LevelSweep:
         bounds = np.searchsorted(lvl[perm], np.arange(lvl.max() + 2))
         return perm, list(zip(bounds[:-1].tolist(), bounds[1:].tolist()))
 
-    def _level_slices(self, a, b, csr):
-        """Device data of one level: entry columns, values and a row-sum selector for each group."""
-        xp = self.xp
-        out = {}
-        for name, (indptr, cols, *vals) in (
-            ("mixed", self._mixed),
-            ("band", self._band),
-        ):
-            p0, p1 = indptr[a], indptr[b]
-            if p1 == p0:
-                out[name] = None
-                continue
-            rows = csr(
-                (
-                    xp.ones(p1 - p0),
-                    xp.arange(p1 - p0),
-                    xp.asarray(indptr[a : b + 1] - p0),
-                ),
-                shape=(b - a, p1 - p0),
-            )
-            out[name] = (rows, xp.asarray(cols[p0:p1]), *(v[p0:p1] for v in vals))
-        return out
-
     def prepare(self, c, ri):
         """Set the step: ``c = gamma h`` and inverse density ``ri``."""
         xp, op = self.xp, self.op
@@ -337,62 +325,18 @@ class LevelSweep:
             n_P = op.T_P.shape[0]
             wc = w[xp.asarray(self.corner), :n_P]
             K = xp.eye(n_P)[None] - c * op.T_P[None, :, :n_P] * wc[:, None, :]
-            if self._kernel is not None:  # preconditioner only: the kernel's precision
-                K = K.astype(self._kernel.dtype)
+            K = K.astype(
+                self._kernel.dtype
+            )  # preconditioner only: the kernel's precision
             kinv = xp.linalg.inv(K)
-        self._prepared = (c, ri, den, w, kinv)
-        if self._kernel is not None:
-            self._kernel.set_step(self._prepared)
+        self._kernel.set_step((c, ri, den, w, kinv))
 
     def solve(self, rhs):
         """Solve the lower system for a mode-major ``rhs`` ``(n_k, N)`` or ``(n_k, N, K)``; returns the same layout."""
         xp = self.xp
         b = xp.moveaxis(rhs.reshape(rhs.shape[:2] + (-1,)), 0, 1)[xp.asarray(self.perm)]
-        if self._kernel is not None:
-            x = self._kernel(b)
-        else:
-            x = self._solve_levels(b)
+        x = self._kernel(b)
         return xp.moveaxis(x[xp.asarray(self.inv_perm)], 0, 1).reshape(rhs.shape)
-
-    def _solve_levels(self, b):
-        """Array version of the sweep: ``b`` and the result ``(N, n_k, K)`` in level order."""
-        xp, op = self.xp, self.op
-        c, ri, den, w, kinv = self._prepared
-        x, xs = xp.zeros_like(b), xp.zeros_like(b)
-        n_cols = b.shape[2]
-        for k, (a, e) in enumerate(self.levels):
-            lv = self._slices[k]
-            r = b[a:e]
-            if lv["mixed"] is not None:
-                rows, cols, va, vd = lv["mixed"]
-                terms = (va + ri * vd)[:, :, None] * xs[cols]
-                prod = (rows @ terms.reshape(len(cols), -1)).reshape(e - a, -1, n_cols)
-                if op.mix is not None:
-                    n_D = op.mix.shape[0]
-                    prod[:, :n_D] = xp.einsum("ij,rjk->rik", op.mix, prod[:, :n_D])
-                r = r + c * prod
-            if lv["band"] is not None:
-                rows, cols, vb = lv["band"]
-                terms = vb[:, :, None] * xs[cols]
-                r = r + c * (rows @ terms.reshape(len(cols), -1)).reshape(
-                    e - a, -1, n_cols
-                )
-            z = r / den[a:e, :, None]
-            x[a:e] = z
-            xs[a:e] = z
-            corner = self._corner_slices[k] if self.corner is not None else None
-            if corner is not None:
-                local, slot = corner
-                n_P = op.T_P.shape[0]
-                u = xp.einsum("pl,rlk->rpk", op.T_P, z[local])
-                y = xp.einsum("rij,rjk->rik", kinv[slot], u)
-                xc = z[local]
-                xc[:, :n_P] += c * w[a + local, :n_P, None] * y
-                x[a + local] = xc
-                xc = xc.copy()
-                xc[:, :n_P] += y
-                xs[a + local] = xc
-        return x
 
 
 def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np):
