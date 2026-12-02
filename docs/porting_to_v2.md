@@ -12,7 +12,8 @@ results. The numerical method is described in {ref}`solver-math`.
 - `import mceq_config` still works with a `DeprecationWarning`; use
   `import MCEq.config as config`.
 - Python 3.10 or newer. GPU support comes from the `cuda` (CUDA 12) or `cuda13`
-  extra, `pip install "MCEq[cuda]"`. MKL is not used.
+  extra, `pip install "MCEq[cuda]"`. MKL is used when selected, or by default on
+  Windows, if `libmkl_rt` can be loaded.
 - `gtracr` is a dependency (geomagnetic cutoffs).
 - The module layout is that of v1.4: `MCEq.core.MCEqRun`,
   `MCEq.particlemanager`, `MCEq.data`, `MCEq.geometry.density_profiles`,
@@ -48,7 +49,7 @@ the ETD2RK exponential integrator, which propagates every species explicitly.
 | `leading_process`, `stability_margin`, `dXmax` | `config.etd2_path` (`eps`, `dX_max`, `dX_min`, `fd_span`), or the same keywords of `solve()` |
 | `hybrid_crossover`, `adv_set["no_mixing"]`, `adv_set["exclude_from_mixing"]` | removed; `adv_set["force_resonance"]` (absolute PDG IDs) treats chosen particles as resonances |
 | `adv_set["disable_resonance_decay"]`, `adv_set["disable_leading_mesons"]` | removed |
-| `kernel_config = "numpy"/"MKL"/"CUDA"/"accelerate"` | `"cpu"` (`cpu_etd2`, MCEq's compiled kernels, the `"auto"` default) or `"cuda"` (`cuda_etd2`, only when requested); `"numpy"`, `"MKL"` and `"accelerate"` select `cpu_etd2` |
+| `kernel_config = "numpy"/"MKL"/"CUDA"/"accelerate"` | `"cpu"` (`cpu_etd2`, MCEq's compiled kernels), `"mkl"` (`mkl_etd2`) or `"cuda"` (`cuda_etd2`, only when requested); `"numpy"` and `"accelerate"` select `cpu_etd2`. `"auto"` takes `cpu_etd2`, on Windows `mkl_etd2` first |
 | `config.mkl_threads`, `set_mkl_threads(n)` | `config.threads`, `set_threads(n)`; `set_mkl_threads` is an alias |
 | `base_url`, `release_tag`, `file_checksum` | `config.mceq_db_manifest` |
 

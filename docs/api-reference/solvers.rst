@@ -54,9 +54,10 @@ The solver is layered like the matrix build:
    sums the same products in the same order.
 3. :func:`make_backend` binds the compiled operator to a kernel:
    :func:`cpu_backend` (the compiled CSR kernel ``CsrApplyOff`` over the
-   row-major ``(dim, K)`` state, both operators in one row pass, and the
-   compiled step stages, on ``config.threads`` workers) or
-   :class:`CudaBackend` (one CSR SpMM kernel for both operators, which keeps
+   row-major ``(dim, K)`` state, both operators in one row pass),
+   :func:`mkl_backend` (MKL sparse BLAS handles, ``MklApplyOff`` on the
+   ctypes binding ``CtypesApplyOff``), both with the compiled step stages on
+   ``config.threads`` workers, or :class:`CudaBackend` (one CSR SpMM kernel for both operators, which keeps
    the sparsity pattern shared by the Legendre modes once). The backend owns
    its buffers and executes the stages of the step on its array module;
    nothing else differs between backends.
@@ -90,9 +91,11 @@ Caching and kernel selection
 :class:`MCEq.core.MCEqRun` caches one compiled operator per (matrices,
 coupling) and one backend per (kernel, state dtype, coupling, operator
 dtype); ``close()`` releases them. ``kernel_config`` selects the backend:
-``cpu_etd2`` (the ``"auto"`` default) or ``cuda_etd2`` (explicit opt-in
-only). Both run :func:`etd2_driver`, so every route (single axis, multi-RHS,
-the LPT carousel, the sec(θ) coupling) is available on both, in fp64 and
+``cpu_etd2``, ``mkl_etd2`` (when ``libmkl_rt`` is found) and ``cuda_etd2``
+(explicit opt-in only). ``"auto"`` takes ``cpu_etd2``, then ``mkl_etd2``; on
+Windows, where ``cpu_etd2`` is built without OpenMP, ``mkl_etd2`` first. Every
+kernel runs :func:`etd2_driver`, so every route (single axis, multi-RHS, the
+LPT carousel, the sec(θ) coupling) is available on all three, in fp64 and
 fp32, in any combination.
 
 :func:`solve_etd2` compiles the operator, binds the backend named by
@@ -105,7 +108,8 @@ Sparse storage
 
 The off-diagonals are CSR on every backend. On the host the kernel walks the
 C-ordered ``(dim, K)`` state in column chunks of 8, 4, 2 and 1 over row
-blocks balanced by nonzeros; at ``K = 1`` it runs an SpMV.
+blocks balanced by nonzeros; MKL runs a row-major SpMM. At ``K = 1`` both
+run an SpMV.
 
 Reference/API
 =============

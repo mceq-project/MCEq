@@ -38,7 +38,10 @@ jobs:
         python-version: ${{ inputs.python-version }}
         allow-prereleases: true
     - name: Install requirements
-      run: uv pip install -e . --group test
+      run: uv pip install -e . --group test ${{ (runner.os != 'macOS' && runner.arch != 'ARM64') && 'mkl' || '' }}
+    - name: Check MKL version
+      if: runner.os != 'macOS' && runner.arch != 'ARM64'
+      run: pip show mkl
     # The v2 data cut to the 31-bin test window (891 GeV .. 891 TeV) and the
     # stored 2D solution, pinned in tests/data/ci_assets.py and
     # baseline_asset.py; the cache key is their hash, so a new pin misses.

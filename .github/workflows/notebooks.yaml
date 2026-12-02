@@ -56,7 +56,8 @@ jobs:
 
       # Editable so the notebooks import the checkout, and a real build because
       # density_profiles pulls in the compiled corsikaatm and nrlmsise00
-      # extensions.
+      # extensions. No mkl: the executing notebooks solve with the default
+      # explicit (euler) route, which needs no sparse backend.
       - name: Install requirements
         run: uv pip install -e . --group notebooks
 
