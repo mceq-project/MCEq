@@ -1,4 +1,5 @@
-"""CUDA kernels of the IMEX level sweep (:class:`MCEq.solvers.imex.LevelSweep`).
+"""CUDA kernels of the IMEX level sweep (:class:`MCEq.solvers.imex.LevelSweep`, :ref:`preconditioner <imex-sweep>`), with the
+letters of the host kernel ``imex_sweep.c``: p (mixed group), q (band), z, u = T_P z, y = K^-1 u, X and Xs.
 
 Per level two launches: ``imex_gather`` sums the products of every row's entries with the solved operand in chunks
 of ``CHUNK`` entries, one thread block per chunk and tile of columns (``threadIdx.x`` over modes x columns,
@@ -27,6 +28,7 @@ extern "C" __global__ void imex_gather(
     const int* __restrict__ Bi, const real* __restrict__ Bv,
     const real* __restrict__ par, const real* __restrict__ Xs, real* part)
 {
+    // part: partial sums of p (mixed group, ch_band 0) or q (band) per chunk; par = (c, ri)
     extern __shared__ real red[];  // [LANES][TX]
     const int TX = blockDim.x, LANES = blockDim.y, t = threadIdx.x, y = threadIdx.y;
     const int ch = c0 + blockIdx.x, kc = t % Kt, l = t / Kt, col = blockIdx.y * Kt + kc;
@@ -61,14 +63,15 @@ extern "C" __global__ void imex_finalize(
     const int* __restrict__ slot, const real* __restrict__ rhs, const real* __restrict__ den,
     const real* __restrict__ w, const real* __restrict__ par, real* X, real* Xs)
 {
-    // Chunks [rc[r], bs[r]) are the mixed group, [bs[r], rc[r + 1]) the band; per-column vectors are [nk][Kt].
+    // Chunks [rc[r], bs[r]) are the mixed group (p), [bs[r], rc[r + 1]) the band (q); per-column vectors are
+    // [nk][Kt]; par = (c, ri).
     extern __shared__ real sh[];
     const int TX = blockDim.x, LANES = blockDim.y, t = threadIdx.x, y = threadIdx.y;
     real* red = sh;                       // [LANES][TX]
-    real* s_p = sh + LANES * TX;          // produced, mixed group
-    real* s_b = s_p + nk * Kt;            // band
-    real* s_z = s_b + nk * Kt;            // diagonal solve
-    real* s_u = s_z + nk * Kt;            // T_P z, [nP][Kt]
+    real* s_p = sh + LANES * TX;          // p, mixed group
+    real* s_b = s_p + nk * Kt;            // q, band
+    real* s_z = s_b + nk * Kt;            // z
+    real* s_u = s_z + nk * Kt;            // u = T_P z, [nP][Kt]
     const int r = a + blockIdx.x, kc = t % Kt, l = t / Kt, col = blockIdx.y * Kt + kc;
     const bool ok = (l < nk) && (col < K), lead = ok && (y == 0);
     const int m = l * Kt + kc;
@@ -84,7 +87,7 @@ extern "C" __global__ void imex_finalize(
         s_b[m] = pb;
     }
     __syncthreads();
-    // backward-removal mixing of the produced particles, then the diagonal
+    // z = (rhs + c (mix p + q)) / den, the mixing on the leading nD modes
     real v = 0;
     if (ok && l < nD)
         for (int k = y; k < nD; k += LANES) v += mixT[k * nD + l] * s_p[k * Kt + kc];
@@ -103,7 +106,7 @@ extern "C" __global__ void imex_finalize(
         if (lead) { X[q] = s_z[m]; Xs[q] = s_z[m]; }
         return;
     }
-    // corner state: u = T_P z, v = K^-1 u, x = z + c w v, Sx = x + v
+    // corner state: u = T_P z, y = K^-1 u (v below), X = z + c w y, Xs = X + y
     v = 0;
     if (ok && l < nP)
         for (int k = y; k < nk; k += LANES) v += TPT[k * nP + l] * s_z[k * Kt + kc];
@@ -162,12 +165,12 @@ class CudaLevelKernel:
 
         self.dtype = dtype = np.dtype(dtype)
 
-        def f64(a):  # values in the sweep's precision
+        def real(a):  # values in the sweep's precision
             return cp.ascontiguousarray(cp.asarray(a, dtype=dtype))
 
-        m_ptr, m_cols, va, vd = sweep._mixed
-        b_ptr, b_cols, vb = sweep._band
-        self.entries = (i32(m_cols), f64(va), f64(vd), i32(b_cols), f64(vb))
+        m_ptr, m_cols, va, vd = sweep._group_p
+        b_ptr, b_cols, vb = sweep._group_q
+        self.entries = (i32(m_cols), real(va), real(vd), i32(b_cols), real(vb))
 
         # chunks ordered by row, the mixed group before the band in every row
         m_row, m_lo, m_hi = _chunks(m_ptr, N)
@@ -182,20 +185,22 @@ class CudaLevelKernel:
         )
         self.n_chunks = len(order)
         row_chunks = np.searchsorted(row[order], np.arange(N + 1))
-        self.rc = i32(row_chunks)
-        self.bs = i32(row_chunks[:-1] + np.bincount(m_row, minlength=N))
+        self.rc = i32(row_chunks)  # first chunk of every row
+        self.bs = i32(
+            row_chunks[:-1] + np.bincount(m_row, minlength=N)
+        )  # first band chunk of every row
         self.level_chunks = [
             (int(row_chunks[a]), int(row_chunks[b])) for a, b in sweep.levels
         ]
 
-        dummy = cp.zeros(1, dtype=dtype)
+        placeholder = cp.zeros(1, dtype=dtype)  # stands for an absent mix or T_P
         self.n_k = op.n_k
         self.n_D = 0 if op.mix is None else op.mix.shape[0]
         self.mix = (
-            dummy if op.mix is None else f64(op.mix.T)
+            placeholder if op.mix is None else real(op.mix.T)
         )  # transposed: coalesced reads
         self.n_P = 0 if op.T_P is None else op.T_P.shape[0]
-        self.T_P = dummy if op.T_P is None else f64(op.T_P.T)
+        self.T_P = placeholder if op.T_P is None else real(op.T_P.T)
         n_corner = 0 if sweep.corner is None else len(sweep.corner)
         slot = np.full(N, -1)
         if n_corner:
@@ -213,7 +218,9 @@ class CudaLevelKernel:
         self.den = cp.zeros((N, op.n_k), dtype=dtype)
         self.w = cp.zeros((N, op.n_k), dtype=dtype)
         self.kinv = (
-            cp.zeros((n_corner, self.n_P, self.n_P), dtype=dtype) if n_corner else dummy
+            cp.zeros((n_corner, self.n_P, self.n_P), dtype=dtype)
+            if n_corner
+            else placeholder
         )
         self._graphs = {}
 
@@ -311,8 +318,10 @@ class CudaLevelKernel:
     def __call__(self, b):
         """Solve for ``b`` ``(N, n_k, K)`` in level order with the step set by :meth:`set_step`."""
         buf = self._buffers(b.shape[2])
+        current, sweep = self.cp.cuda.get_current_stream(), buf["stream"]
         self.cp.copyto(buf["b"], b)
-        self.cp.cuda.get_current_stream().synchronize()
-        buf["graph"].launch(stream=buf["stream"])
-        buf["stream"].synchronize()
+        # ordered on the device: the graph after the copy, the caller after the graph
+        sweep.wait_event(current.record())
+        buf["graph"].launch(stream=sweep)
+        current.wait_event(sweep.record())
         return buf["x"].astype(b.dtype)

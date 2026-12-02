@@ -22,15 +22,17 @@ import numpy as np
 import scipy.sparse as sp
 
 from MCEq import config
-from MCEq.operators.compiled import coupled_corner
+from MCEq.operators.compiled import PATTERN_SLACK, coupled_corner, mode_pattern
 from MCEq.solvers import numerics
-from MCEq.solvers.numerics import diagonal_factors, left_matmul, step_buffers
+from MCEq.solvers.numerics import diagonal_factors, step_buffers
 
 __all__ = [
     "CsrApplyOff",
     "CtypesApplyOff",
     "HostBackend",
     "cpu_backend",
+    "left_matmul",
+    "parallel_slices",
     "serial_dense_blas",
     "state_dtype",
 ]
@@ -57,6 +59,48 @@ def serial_dense_blas(xp):
     return blas.limit(limits=1)
 
 
+_POOL = None
+
+
+def parallel_slices(fn, n, grain=1):
+    """``fn(lo, hi)`` over ``config.threads`` slices of ``range(n)`` (at least
+    ``grain`` each) on a persistent thread pool, for numpy calls that release
+    the GIL; idle pool threads block instead of spinning."""
+    global _POOL
+    t = max(1, min(int(config.threads), n // grain))
+    if t == 1:
+        fn(0, n)
+        return
+    if _POOL is None or _POOL._max_workers < t:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _POOL = ThreadPoolExecutor(t)
+    edges = np.linspace(0, n, t + 1).astype(int)
+    list(_POOL.map(lambda i: fn(edges[i], edges[i + 1]), range(t)))
+
+
+def left_matmul(matrix, plane, out=None):
+    """:func:`MCEq.solvers.numerics.left_matmul` on column slices of the
+    thread pool: the dense mode algebra runs under the one-thread BLAS limit
+    of :func:`serial_dense_blas`. ``out`` may be ``plane`` (in place)."""
+    plane_2d = plane.reshape(plane.shape[0], -1)
+    shape = (matrix.shape[0], plane_2d.shape[1])
+    if out is None:
+        res = np.empty(shape, dtype=np.result_type(matrix, plane_2d))
+    else:
+        res = out.reshape(shape)
+    in_place = np.may_share_memory(res, plane_2d)
+
+    def part(a, b):
+        if in_place:  # a slice's columns depend only on themselves
+            res[:, a:b] = matrix @ plane_2d[:, a:b]
+        else:
+            np.matmul(matrix, plane_2d[:, a:b], out=res[:, a:b])
+
+    parallel_slices(part, shape[1], 1 << 12)
+    return res.reshape((matrix.shape[0],) + plane.shape[1:]) if out is None else out
+
+
 def state_dtype(dtype):
     """``dtype`` as float64 or float32; anything else raises ``ValueError``."""
     dtype = np.dtype(dtype)
@@ -77,49 +121,55 @@ _BLOCK_NNZ = 16384
 
 
 class CsrApplyOff:
-    """``out = int_off x + ri dec_off x`` in one pass of the ``csr_apply_off``
-    kernel over the C-contiguous ``(dim, K)`` buffers of the driver, on
-    ``config.threads`` workers; with ``accumulate`` the result is added
-    to ``out``. The operators are cast to ``dtype`` once."""
+    """``F = int_off x + ri dec_off x``, the off-diagonal product of the ETD2
+    step (:ref:`solver-math`, stages 2 and 4), in one pass of the
+    ``csr_apply_off`` kernel over the C-contiguous ``(dim, K)`` buffers of the
+    driver, on ``config.threads`` workers; with ``accumulate`` the result is
+    added to ``out``. The operators are cast to ``dtype`` once; on ``n_k``
+    angular modes of (nearly) one pattern the pattern is stored once
+    (:func:`~MCEq.operators.compiled.mode_pattern`)."""
 
     name = "cpu"
 
-    def __init__(self, int_off, dec_off, dtype=np.float64):
+    def __init__(self, int_off, dec_off, dtype=np.float64, n_k=1):
         self.dtype = np.dtype(dtype)
         self._ct = _C_POINTER[self.dtype.type]
         suffix = "f64" if self.dtype == np.float64 else "f32"
         self._fn = getattr(_kernels(), "csr_apply_off_" + suffix)
-        csr = []
-        for m in (int_off, dec_off):
-            m = sp.csr_matrix(m, dtype=self.dtype)
-            m.sum_duplicates()
-            csr.append(
-                (
-                    np.ascontiguousarray(m.indptr, dtype=np.int64),
-                    np.ascontiguousarray(m.indices, dtype=np.int32),
-                    np.ascontiguousarray(m.data, dtype=self.dtype),
-                )
-            )
-        self._csr = csr
-        # row blocks of about _BLOCK_NNZ nonzeros, balanced by nonzeros + rows
-        dim = int_off.shape[0]
-        work = csr[0][0] + csr[1][0] + np.arange(dim + 1)
-        nblk = int(min(dim, max(256, work[-1] // _BLOCK_NNZ)))
+        patterns = [mode_pattern([m], n_k, PATTERN_SLACK) for m in (int_off, dec_off)]
+        if None in patterns:
+            n_k = 1
+            patterns = [mode_pattern([m], 1) for m in (int_off, dec_off)]
+        self.n_k, self.n_state = n_k, int_off.shape[0] // n_k
+        # (indptr, indices, values) of A and B; keeps the arrays behind the
+        # pointers in _mats alive
+        self._csr = [
+            (ptr, ind, np.ascontiguousarray(val, dtype=self.dtype))
+            for ptr, ind, (val,) in patterns
+        ]
+        # blocks of states with about _BLOCK_NNZ weighted entries (nonzeros of
+        # A and B plus one per row, over all modes), at least 256 blocks
+        n = self.n_state
+        work = (self._csr[0][0] + self._csr[1][0] + np.arange(n + 1)) * n_k
+        nblk = int(min(n, max(256, work[-1] // _BLOCK_NNZ)))
         blk = np.searchsorted(work, np.linspace(0, work[-1], nblk + 1))
-        blk[0], blk[-1] = 0, dim
+        blk[0], blk[-1] = 0, n
         self._blk = np.unique(blk).astype(np.intc)
         self._mats = [self._blk.size - 1, self._blk.ctypes.data_as(POINTER(c_int))]
-        for ptr, ind, val in csr:
+        for ptr, ind, val in self._csr:
             self._mats += [
                 ptr.ctypes.data_as(POINTER(c_longlong)),
                 ind.ctypes.data_as(POINTER(c_int)),
                 val.ctypes.data_as(self._ct),
+                val.shape[1],
             ]
+        self.K = None
         self._ptrs = {}
 
-    def bind(self, dim, K, nsteps):
+    def bind(self, dim, K, nsteps=0):
+        """Prepare for ``(dim, K)`` buffers."""
         self.K = K
-        self.threads = max(1, int(config.threads))
+        self._threads = max(1, int(config.threads))
         self._ptrs = {}
         self._ri = np.zeros(K, dtype=self.dtype)
         self._ri_p = self._ri.ctypes.data_as(self._ct)
@@ -134,6 +184,8 @@ class CsrApplyOff:
         return entry[1]
 
     def __call__(self, x, out, ri, accumulate=False):
+        """``out = acc out + int_off x + ri dec_off x`` on driver buffers;
+        ``ri`` a scalar or ``(K,)``."""
         self._run(self._ptr(x), self._ptr(out), ri, accumulate)
 
     def product(self, x, ri=0.0, out=None):
@@ -141,8 +193,8 @@ class CsrApplyOff:
         ``ri``) as a new array, or added to the C-contiguous ``out``; the
         pointers are not memoized."""
         x = np.ascontiguousarray(x, dtype=self.dtype)
-        if getattr(self, "K", None) != x.shape[1]:
-            self.bind(x.shape[0], x.shape[1], 0)
+        if self.K != x.shape[1]:
+            self.bind(*x.shape)
         acc = out is not None
         if not acc:
             out = np.empty_like(x)
@@ -152,6 +204,7 @@ class CsrApplyOff:
         return out
 
     def _run(self, x_p, out_p, ri, accumulate):
+        """Launch the kernel on the pointers ``x_p``, ``out_p``."""
         per_lane = np.ndim(ri) > 0
         if per_lane:
             np.copyto(self._ri, ri)
@@ -162,13 +215,15 @@ class CsrApplyOff:
             nblk,
             blk,
             self.K,
+            self.n_k,
+            self.n_state,
             *mats,
             self._ri_p,
             int(per_lane),
             int(accumulate),
             x_p,
             out_p,
-            self.threads,
+            self._threads,
         )
 
     def close(self):
@@ -290,7 +345,9 @@ class HostBackend:
         if self.op.band_off is not None:
             if self._band is None:
                 empty = sp.csr_matrix(self.op.band_off.shape)
-                self._band = CsrApplyOff(self.op.band_off, empty, self.dtype)
+                self._band = CsrApplyOff(
+                    self.op.band_off, empty, self.dtype, self.op.n_modes
+                )
             self._band.bind(dim, K, nsteps)
 
     def coupling(self):
@@ -349,19 +406,25 @@ class HostBackend:
     def _diagonal_factors(self, h, ri, b):
         """:func:`~MCEq.solvers.numerics.diagonal_factors` of the operator's
         diagonals into the buffers ``b``, in the C stage."""
-        arrays = (self.d_int, self.d_dec, b["eD"], b["phi1"], b["phi2"])
-        if not all(a.flags.c_contiguous for a in arrays):
-            diagonal_factors(h, ri, self.d_int, self.d_dec, b)
-            return
-        lane = self._lane
+        lane = self._lane  # lane rows (h, ri), (2, K)
         lane[0], lane[1] = h, ri
+        h_p, ri_p, d_int, d_dec, eD, hphi1, hphi2 = self._ptrs(
+            (*self._lane_rows, self.d_int, self.d_dec, b["eD"], b["phi1"], b["phi2"]),
+            POINTER(c_double),
+        )
         _kernels().etd2_diag_factors(
             b["eD"].shape[0],
             lane.shape[1],
             int(self.d_int.ndim == 2),
-            numerics._PHI1_SMALL,
-            numerics._PHI2_SMALL,
-            *self._ptrs((*self._lane_rows, *arrays), POINTER(c_double)),
+            numerics.PHI1_SMALL,
+            numerics.PHI2_SMALL,
+            h_p,
+            ri_p,
+            d_int,
+            d_dec,
+            eD,
+            hphi1,
+            hphi2,
             self._threads,
         )
 
@@ -382,7 +445,7 @@ class HostBackend:
         return out
 
     def predictor(self, eD, x, hphi1, F, out):
-        """``a = eD x + hphi1 F``."""
+        """``a = eD x + hphi1 F`` (:ref:`solver-math`, stage 3)."""
         self._predict(
             self._dim,
             self._K,
@@ -391,7 +454,7 @@ class HostBackend:
         )
 
     def corrector(self, a, F_a, F, hphi2, out):
-        """``x = a + hphi2 (F_a - F)``."""
+        """``x = a + hphi2 (F_a - F)`` (:ref:`solver-math`, stage 5)."""
         self._correct(
             self._dim,
             self._K,
@@ -422,4 +485,6 @@ class HostBackend:
 def cpu_backend(op, dtype=np.float64):
     """Host backend on the CSR kernel of :mod:`MCEq.solvers._kernels.etd2`."""
     dtype = state_dtype(dtype)
-    return HostBackend(op, CsrApplyOff(op.int_off, op.dec_off, dtype), dtype)
+    return HostBackend(
+        op, CsrApplyOff(op.int_off, op.dec_off, dtype, op.n_modes), dtype
+    )

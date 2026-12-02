@@ -21,8 +21,8 @@ import numpy as np
 
 #: Taylor-switch radii of phi1 (order 2) and phi2 (order 3); worst relative
 #: error 7.9e-13 / 5.4e-12.
-_PHI1_SMALL = 1.3e-4
-_PHI2_SMALL = 6.31e-3
+PHI1_SMALL = 1.3e-4
+PHI2_SMALL = 6.31e-3
 _INV_6 = 1.0 / 6.0
 _INV_24 = 1.0 / 24.0
 _INV_120 = 1.0 / 120.0
@@ -54,10 +54,10 @@ PHI_C_BODY = f"""
 const double e = exp(z);
 const double em1 = e - 1.0;
 const double az = (z >= 0.0) ? z : -z;
-const double p1 = (az > {_PHI1_SMALL!r})
+const double p1 = (az > {PHI1_SMALL!r})
                 ? em1 / z
                 : 1.0 + z * (0.5 + z * {_INV_6!r});
-const double p2 = (az > {_PHI2_SMALL!r})
+const double p2 = (az > {PHI2_SMALL!r})
                 ? (em1 - z) / (z * z)
                 : 0.5 + z * ({_INV_6!r} + z * ({_INV_24!r} + z * {_INV_120!r}));
 """
@@ -69,7 +69,7 @@ def phi_factors(z, e, phi1, phi2, work):
         phi1(z) = (e^z - 1) / z        Taylor 1 + z/2 + z^2/6
         phi2(z) = (e^z - 1 - z) / z^2  Taylor 1/2 + z/6 + z^2/24 + z^3/120
 
-    Inside :data:`_PHI1_SMALL` / :data:`_PHI2_SMALL` the series replaces the
+    Inside :data:`PHI1_SMALL` / :data:`PHI2_SMALL` the series replaces the
     quotient. ``work`` is the ``(em1, t, mask)`` triple of :func:`phi_work`,
     the shape of ``z``.
     """
@@ -82,7 +82,7 @@ def phi_factors(z, e, phi1, phi2, work):
     np.add(phi1, 0.5, out=phi1)
     np.multiply(z, phi1, out=phi1)
     np.add(phi1, 1.0, out=phi1)
-    np.greater(t, _PHI1_SMALL, out=mask)
+    np.greater(t, PHI1_SMALL, out=mask)
     np.divide(em1, z, out=phi1, where=mask)
 
     np.multiply(z, _INV_120, out=phi2)
@@ -91,7 +91,7 @@ def phi_factors(z, e, phi1, phi2, work):
     np.add(phi2, _INV_6, out=phi2)
     np.multiply(z, phi2, out=phi2)
     np.add(phi2, 0.5, out=phi2)
-    np.greater(t, _PHI2_SMALL, out=mask)
+    np.greater(t, PHI2_SMALL, out=mask)
     np.subtract(em1, z, out=em1)
     np.multiply(z, z, out=t)
     np.divide(em1, t, out=phi2, where=mask)

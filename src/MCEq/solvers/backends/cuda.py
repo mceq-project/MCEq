@@ -7,8 +7,9 @@ the kernels compile on first use.
 from types import SimpleNamespace
 
 import numpy as np
+import scipy.sparse as sp
 
-from MCEq.operators.compiled import coupled_corner
+from MCEq.operators.compiled import PATTERN_SLACK, coupled_corner, mode_pattern
 from MCEq.solvers.backends.host import state_dtype
 from MCEq.solvers.numerics import CORRECTOR_EXPR, PHI_C_BODY, PREDICTOR_EXPR
 
@@ -63,8 +64,8 @@ def _preload_nvidia_pip_libs():
 # (the modes of a 2D operator, else ``n_blk = 1``), stored once.
 # Groups walk tiles of ``_SPMM_TILE`` pattern rows through every block in
 # turn, so a tile's indices are read from cache after the first block.
-# ``csr_spmm_acc`` adds one operator's product to ``out`` on the same lane
-# layout (the Legendre continuous-loss band).
+# With ``acc`` the product is added to ``y`` (the Legendre continuous-loss
+# band, with an empty B).
 # --------------------------------------------------------------------
 _CSR_SPMM_SRC = r"""
 template <typename T, int KC>
@@ -126,7 +127,7 @@ __device__ __forceinline__ void row_dot(const int* __restrict__ indptr,
     }
 }
 
-// y = A x + ri B x over (n_blk * N, K) C-ordered x and y. A and B are n_blk
+// y = acc y + A x + ri B x over (n_blk * N, K) C-ordered x and y. A and B are n_blk
 // diagonal blocks of N rows with one pattern (ip, idx) each; block b's values
 // start at b * nnz. ri is read as ri[k * ri_stride]: stride 0 for one shared
 // value, 1 for one per lane. Every lane of a warp reaches the shuffles
@@ -141,7 +142,7 @@ __global__ void csr_spmm_off(const int N, const int n_blk, const int tile,
                              const V* __restrict__ dB, const int nnzB,
                              const T* __restrict__ x,
                              const T* __restrict__ ri, const int ri_stride,
-                             T* __restrict__ y)
+                             const int acc, T* __restrict__ y)
 {
     constexpr int LPR = S * C, KC = K / C;
     const int lane = threadIdx.x & (LPR - 1);
@@ -159,29 +160,8 @@ __global__ void csr_spmm_off(const int N, const int n_blk, const int tile,
         #pragma unroll
         for (int q = 0; q < KC; ++q) {
             const int k = lane * KC + q;
-            y[row * K + k] = accA[q] + ri[k * ri_stride] * accB[q];
+            y[row * K + k] = (acc ? y[row * K + k] : T(0)) + (accA[q] + ri[k * ri_stride] * accB[q]);
         }
-    }
-}
-
-// y += A x: the continuous-loss band of a Legendre operator.
-template <typename T, typename V, int K, int S, int C>
-__global__ void csr_spmm_acc(const int n_rows,
-                             const int* __restrict__ ipA,
-                             const int* __restrict__ idxA,
-                             const V* __restrict__ dA,
-                             const T* __restrict__ x,
-                             T* __restrict__ y)
-{
-    constexpr int LPR = S * C, KC = K / C;
-    const int lane = threadIdx.x & (LPR - 1);
-    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / LPR;
-    const bool active = row < n_rows;
-    T acc[KC];
-    row_dot<T, V, K, S, C>(ipA, idxA, dA, x, row, active, lane, acc);
-    if (active && lane < C) {
-        #pragma unroll
-        for (int i = 0; i < KC; ++i) y[(size_t)row * K + lane * KC + i] += acc[i];
     }
 }
 """
@@ -193,11 +173,11 @@ _SPMM_BLOCK = 256
 _SPMM_TILE = 256
 
 #: ``(S, C)`` of the SpMM kernel per state itemsize and K (powers of two),
-#: tuned on an RTX 3090 with the 2D production operator (about 800 nonzeros
-#: per row); :func:`_lane_map` narrows S for shorter rows.
+#: tuned on an RTX 3090 with the 2D production operators; :func:`_lane_map`
+#: narrows S for shorter rows.
 _LANE_MAPS = {
     8: {
-        1: (32, 1),
+        1: (16, 1),
         2: (16, 2),
         4: (8, 4),
         8: (4, 8),
@@ -217,15 +197,14 @@ _LANE_MAPS = {
 }
 
 
-def _lane_map(K, itemsize, row_nnz=None, kernel="csr_spmm_off"):
+def _lane_map(K, itemsize, row_nnz=None):
     """``(S, C)`` for ``K`` state columns: the :data:`_LANE_MAPS` entry, else
-    ``(16, 1)``; ``S`` is halved while ``16 S`` exceeds ``row_nnz``, the
-    nonzeros per row of both operators together. The band kernel
-    ``csr_spmm_acc`` (about two nonzeros per row) takes ``S = 1``."""
+    ``(16, 1)``; ``S`` is halved while a lane would get fewer than 16
+    nonzeros of a row (4 at ``K = 1``, where every lane loads one value per
+    nonzero), ``row_nnz`` the nonzeros per row of both operators together."""
     S, C = _LANE_MAPS[itemsize].get(K, (16, 1))
-    if kernel == "csr_spmm_acc":
-        return 1, C
-    while row_nnz is not None and S > 1 and 16 * S > row_nnz:
+    per_lane = 4 if K == 1 else 16
+    while row_nnz is not None and S > 1 and per_lane * S > row_nnz:
         S //= 2
     return S, C
 
@@ -233,17 +212,17 @@ def _lane_map(K, itemsize, row_nnz=None, kernel="csr_spmm_off"):
 _SPMM_KERNELS = {}
 
 
-def _spmm_kernel(cp, dtype, K, row_nnz=None, kernel="csr_spmm_off", value_dtype=None):
-    """The compiled ``kernel<T, V, K, S, C>`` of :data:`_CSR_SPMM_SRC` (state
+def _spmm_kernel(cp, dtype, K, row_nnz=None, value_dtype=None):
+    """The compiled ``csr_spmm_off<T, V, K, S, C>`` of :data:`_CSR_SPMM_SRC` (state
     ``dtype``, operator values ``value_dtype``, default the state's) and its
     lanes per row; cached per process."""
     dtype = np.dtype(dtype)
     value_dtype = dtype if value_dtype is None else np.dtype(value_dtype)
-    S, C = _lane_map(K, dtype.itemsize, row_nnz, kernel)
-    key = (dtype, value_dtype, int(K), kernel, S, C)
+    S, C = _lane_map(K, dtype.itemsize, row_nnz)
+    key = (dtype, value_dtype, int(K), S, C)
     if key not in _SPMM_KERNELS:
         T, V = ({8: "double", 4: "float"}[d.itemsize] for d in (dtype, value_dtype))
-        name = f"{kernel}<{T},{V},{K},{S},{C}>"
+        name = f"csr_spmm_off<{T},{V},{K},{S},{C}>"
         mod = cp.RawModule(
             code=_CSR_SPMM_SRC, options=("-std=c++17",), name_expressions=(name,)
         )
@@ -251,58 +230,99 @@ def _spmm_kernel(cp, dtype, K, row_nnz=None, kernel="csr_spmm_off", value_dtype=
     return _SPMM_KERNELS[key]
 
 
-#: Largest growth of the shared pattern over the fullest block, see
-#: :func:`_block_pattern`.
-_PATTERN_SLACK = 0.05
-
-
-def _block_pattern(csr, n_blk):
-    """``(indptr, indices, data)`` of one sparsity pattern shared by the
-    ``n_blk`` diagonal blocks of ``csr``, with every block's values on it
-    (block ``b`` at ``data[b * nnz:]``), or None.
-
-    The pattern is the union of the blocks' patterns, explicit zeros where a
-    block lacks an entry: the 2D modes nearly share one (the Legendre
-    operators differ by a few residual entries at l = 0). None when ``csr``
-    has entries off the diagonal blocks or the union exceeds the fullest
-    block by more than :data:`_PATTERN_SLACK`; the full CSR is then kept.
-    """
-    dim = csr.shape[0]
-    N = dim // n_blk
-    if n_blk < 2 or N * n_blk != dim:
-        return None
-    blocks = [
-        csr[b * N : (b + 1) * N, b * N : (b + 1) * N].tocsr() for b in range(n_blk)
-    ]
-    if sum(blk.nnz for blk in blocks) != csr.nnz:
-        return None
-    keys = [
-        np.repeat(np.arange(N, dtype=np.int64), np.diff(blk.indptr)) * N + blk.indices
-        for blk in blocks
-    ]
-    union = np.unique(np.concatenate(keys))
-    if union.size > (1 + _PATTERN_SLACK) * max(blk.nnz for blk in blocks):
-        return None
-    data = np.zeros((n_blk, union.size), dtype=csr.dtype)
-    for b, (blk, key) in enumerate(zip(blocks, keys)):
-        data[b, np.searchsorted(union, key)] = blk.data
-    indptr = np.searchsorted(union // N, np.arange(N + 1)).astype(np.int64)
-    return indptr, union % N, data.ravel()
-
-
 class _DeviceCsr:
     """The three arrays of a CSR matrix on the device, ``data`` in the
-    operator value dtype; with a ``pattern`` of :func:`_block_pattern` the shared pattern
-    once and every block's values on it. ``nnz`` is per block."""
+    operator value dtype; with a ``pattern`` of
+    :func:`~MCEq.operators.compiled.mode_pattern` the shared pattern once and
+    every block's values on it. ``nnz`` is per block."""
 
     def __init__(self, cp, csr, dtype, pattern=None):
-        indptr, indices, data = (
-            (csr.indptr, csr.indices, csr.data) if pattern is None else pattern
-        )
+        if pattern is None:
+            indptr, indices, data = csr.indptr, csr.indices, csr.data
+        else:
+            indptr, indices, (data,) = pattern
+            data = data.ravel()
         self.nnz = int(indices.size)
         self.indptr = cp.asarray(indptr, dtype=cp.int32)
         self.indices = cp.asarray(indices, dtype=cp.int32)
         self.data = cp.asarray(data, dtype=dtype)
+
+
+def left_matmul(matrix, plane, out=None):
+    """The device form of :func:`MCEq.solvers.numerics.left_matmul`; ``out``
+    may be ``plane`` (in place)."""
+    import cupy as cp
+
+    plane_2d = plane.reshape(plane.shape[0], -1)
+    if out is None:
+        return (matrix @ plane_2d).reshape((matrix.shape[0],) + plane.shape[1:])
+    res = out.reshape(matrix.shape[0], -1)
+    if cp.may_share_memory(res, plane_2d):
+        res[...] = matrix @ plane_2d
+    else:
+        cp.matmul(matrix, plane_2d, out=res)
+    return out
+
+
+class CudaSpmm:
+    """``out = acc out + int_off x + ri dec_off x``, the off-diagonal product
+    ``F = N x`` of the ETD2 step (:ref:`solver-math`, stages 2 and 4), on the
+    device with the SpMM kernel: the counterpart of
+    :class:`MCEq.solvers.backends.host.CsrApplyOff`, with the same shared
+    mode pattern when the matrices are ``n_k`` diagonal blocks of (nearly)
+    one pattern. Values in ``value_dtype``, state in ``dtype``."""
+
+    def __init__(self, cp, int_off, dec_off, dtype, value_dtype=None, n_k=1):
+        self.cp, self.dtype = cp, np.dtype(dtype)
+        self.value_dtype = self.dtype if value_dtype is None else np.dtype(value_dtype)
+        mats = [sp.csr_matrix(m) for m in (int_off, dec_off)]
+        patterns = [None, None]
+        if n_k > 1:
+            patterns = [mode_pattern([m], n_k, PATTERN_SLACK) for m in mats]
+        if None in patterns:
+            n_k, patterns = 1, [None, None]
+        self.n_blk = n_k
+        self.A, self.B = (
+            _DeviceCsr(cp, m, self.value_dtype, p) for m, p in zip(mats, patterns)
+        )
+        self.K = None
+        self._ri = cp.zeros((), dtype=self.dtype)  # filled on the device, no upload
+
+    def bind(self, dim, K, nsteps=0):
+        """Compile the kernel for ``(dim, K)`` buffers and set its launch."""
+        N = dim // self.n_blk
+        A, B = self.A, self.B
+        self._fn, lanes = _spmm_kernel(
+            self.cp, self.dtype, K, (A.nnz + B.nnz) / N, self.value_dtype
+        )
+        groups = -(-N // _SPMM_TILE) * _SPMM_TILE * self.n_blk
+        self._grid = (-(-groups * lanes // _SPMM_BLOCK),)
+        self._args = (np.int32(N), np.int32(self.n_blk), np.int32(_SPMM_TILE)) + tuple(
+            v for m in (A, B) for v in (m.indptr, m.indices, m.data, np.int32(m.nnz))
+        )
+        self.K = K
+
+    def __call__(self, x, out, ri, accumulate=False):
+        """``ri``: device array in the state dtype, 0-d or ``(K,)`` per lane."""
+        stride = np.int32(0 if ri.ndim == 0 else 1)
+        self._fn(
+            self._grid,
+            (_SPMM_BLOCK,),
+            (*self._args, x, ri, stride, np.int32(accumulate), out),
+        )
+
+    def product(self, x, ri=0.0, out=None):
+        """``int_off x + ri dec_off x`` of a ``(dim, K)`` device array, scalar
+        ``ri``, as a new array or added to ``out``."""
+        x = self.cp.ascontiguousarray(x, dtype=self.dtype)
+        if self.K != x.shape[1]:
+            self.bind(*x.shape)
+        acc = out is not None
+        if not acc:
+            out = self.cp.empty_like(x)
+        self._ri.fill(ri)
+        self(x, out, self._ri, acc)
+        return out
 
 
 # --------------------------------------------------------------------
@@ -369,7 +389,7 @@ class CudaBackend:
     (default: the state ``dtype``; float32 under a float64 state halves the
     bytes the SpMM streams), the diagonals in fp64. When both off-diagonal
     matrices are ``n_k`` diagonal blocks of (nearly) one pattern, a shared
-    pattern is kept (:func:`_block_pattern`). The stages are the CSR SpMM of
+    pattern is kept (:class:`CudaSpmm`). The stages are the CSR SpMM of
     :func:`_spmm_kernel`, cublas GEMMs and the fused kernels of
     :func:`_cuda_etd2_kernels`, in the order of
     :class:`MCEq.solvers.backends.host.HostBackend`; the diagonals and the
@@ -396,46 +416,25 @@ class CudaBackend:
         self.value_dtype = val
         self.device_id = int(device_id)
         cp.cuda.Device(self.device_id).use()
-        int_off, dec_off = op.int_off.tocsr(), op.dec_off.tocsr()
-        patterns = [_block_pattern(m, op.layout.n_k) for m in (int_off, dec_off)]
-        if None in patterns:
-            patterns = [None, None]
-        self.n_blk = 1 if patterns[0] is None else int(op.layout.n_k)
-        self.cu_int_off = _DeviceCsr(cp, int_off, val, patterns[0])
-        self.cu_dec_off = _DeviceCsr(cp, dec_off, val, patterns[1])
-        self.cu_band_off = (
-            None if op.band_off is None else _DeviceCsr(cp, op.band_off, val)
-        )
+        self._off = CudaSpmm(cp, op.int_off, op.dec_off, dtype, val, op.n_modes)
+        self._band = None
+        if op.band_off is not None:
+            empty = sp.csr_matrix(op.band_off.shape)
+            self._band = CudaSpmm(cp, op.band_off, empty, dtype, val, op.n_modes)
         self.d_int = cp.asarray(op.d_int, dtype=cp.float64)
         self.d_dec = cp.asarray(op.d_dec, dtype=cp.float64)
         self._kernels = _cuda_etd2_kernels()
         self._coupling = None
-        self._band = None
+        self._zero = cp.zeros((), dtype=dtype)
 
     def bind(self, dim, K, per_lane, nsteps):
         cp, dtype = self.cp, self.dtype
         cp.cuda.Device(self.device_id).use()
         self._per_lane = per_lane
         self._state = tuple(cp.empty((dim, K), dtype=dtype) for _ in range(4))
-        A, B, n_blk = self.cu_int_off, self.cu_dec_off, self.n_blk
-        N = dim // n_blk
-        vdt = self.value_dtype
-        self._spmm, lanes = _spmm_kernel(
-            cp, dtype, K, (A.nnz + B.nnz) / N, value_dtype=vdt
-        )
-        n_tiles = (N + _SPMM_TILE - 1) // _SPMM_TILE
-        groups = n_tiles * _SPMM_TILE * n_blk
-        self._spmm_grid = ((groups * lanes + _SPMM_BLOCK - 1) // _SPMM_BLOCK,)
-        self._spmm_args = (np.int32(N), np.int32(n_blk), np.int32(_SPMM_TILE)) + tuple(
-            v for m in (A, B) for v in (m.indptr, m.indices, m.data, np.int32(m.nnz))
-        )
-        band = self.cu_band_off
-        if band is not None:
-            kern, lanes = _spmm_kernel(
-                cp, dtype, K, kernel="csr_spmm_acc", value_dtype=vdt
-            )
-            grid = ((dim * lanes + _SPMM_BLOCK - 1) // _SPMM_BLOCK,)
-            self._band = (kern, grid, (band.indptr, band.indices, band.data))
+        self._off.bind(dim, K)
+        if self._band is not None:
+            self._band.bind(dim, K)
         # (dim, 1) for one shared integration path, (dim, K) for one per lane;
         # either broadcasts over the state in the two elementwise stages.
         self._factors = tuple(
@@ -465,26 +464,16 @@ class CudaBackend:
 
     def apply_band(self, x, out):
         """``out += band_off x``: the continuous-loss off-diagonal of a
-        Legendre operator, from the device copy uploaded with the operator."""
-        kern, grid, args = self._band
-        kern(grid, (_SPMM_BLOCK,), (np.int32(x.shape[0]), *args, x, out))
+        Legendre operator."""
+        self._band(x, out, self._zero, accumulate=True)
 
     def apply_off(self, x, out, ri):
         """``out = int_off x + ri dec_off x`` in one launch. ``ri`` is a
         device array in the state dtype, 0-d for a shared path or ``(K,)``
         per lane."""
-        stride = np.int32(0 if ri.ndim == 0 else 1)
-        self._spmm(
-            self._spmm_grid, (_SPMM_BLOCK,), (*self._spmm_args, x, ri, stride, out)
-        )
+        self._off(x, out, ri)
 
-    def left_matmul(self, matrix, plane, out=None):
-        """The device form of :func:`MCEq.solvers.numerics.left_matmul`."""
-        plane_2d = plane.reshape(plane.shape[0], -1)
-        if out is None:
-            return (matrix @ plane_2d).reshape((matrix.shape[0],) + plane.shape[1:])
-        self.cp.matmul(matrix, plane_2d, out=out.reshape(matrix.shape[0], -1))
-        return out
+    left_matmul = staticmethod(left_matmul)
 
     def diag_factors(self, h, ri):
         """``eD, h phi1, h phi2`` of ``h (d_int + ri d_dec)``, broadcastable
@@ -528,4 +517,4 @@ class CudaBackend:
 
     def close(self):
         self._state = self._factors = self._diag = self._corner_diag = None
-        self._spmm = self._spmm_args = self._coupling = self._band = None
+        self._coupling = None
