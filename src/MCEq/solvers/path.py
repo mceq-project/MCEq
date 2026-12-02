@@ -30,7 +30,8 @@ def etd2_nonuniform_path(
     step, which crosses the spline-saturation cap.
 
     Args:
-      density_model: object with ``r_X2rho(X)`` and ``max_X``.
+      density_model: object with ``r_X2rho(X)`` and ``max_X``; its
+        ``r_X2rho_scalar()``, if present, serves the step loop.
       X_start (float | None): starting depth in g/cm^2; ``None`` →
         ``config.X_start``.
       eps (float | None): within-step ``rho_inv`` variation tolerance;
@@ -92,7 +93,9 @@ def etd2_nonuniform_path(
     X = float(X_start)
     step = 0
     while X < max_X:
-        rate = abs(log(float(ri_scalar(X + fd_span))) - log(float(ri_scalar(X)))) / fd_span
+        rate = (
+            abs(log(float(ri_scalar(X + fd_span))) - log(float(ri_scalar(X)))) / fd_span
+        )
         h = min(dX_max, eps / rate) if rate > 0 else dX_max
         h = max(h, dX_min)
         h = min(h, max_X - X)

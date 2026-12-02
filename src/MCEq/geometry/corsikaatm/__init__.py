@@ -45,8 +45,11 @@ def corsika_get_density_vec(h_cm, a, b, c, t, hl):
     rho = np.empty_like(h)
     p = POINTER(c_double)
     corsika_acc.corsika_get_density_vec(
-        h.size, *(np.ascontiguousarray(x, dtype=np.float64).ctypes.data_as(p)
-                  for x in (h, rho, a, b, c, t, hl))
+        h.size,
+        *(
+            np.ascontiguousarray(x, dtype=np.float64).ctypes.data_as(p)
+            for x in (h, rho, a, b, c, t, hl)
+        ),
     )
     return rho
 

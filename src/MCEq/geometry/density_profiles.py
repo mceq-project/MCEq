@@ -1,8 +1,8 @@
 """Atmosphere models: CORSIKA, Shibata, isothermal, NRLMSISE-00 and AIRS, and the material target."""
 
 import warnings
-from bisect import bisect_right
 from abc import ABCMeta, abstractmethod
+from bisect import bisect_right
 from os.path import join
 from time import time
 
