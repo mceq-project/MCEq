@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import pytest
 
-pytestmark = pytest.mark.xdist_group("spacc")
+pytestmark = pytest.mark.xdist_group("zenith")
 
 
 def test_theta_deg_tracks_set_zenith_azimuth(mceq_sib21):

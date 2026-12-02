@@ -68,9 +68,8 @@ under `docs/` (Sphinx).
 ## What changed in v2 (vs. the 1.x API users may know)
 
 - **ETD2RK exponential integrator** replaces the forward-Euler solvers; kernels
-  are `cpu_etd2` (compiled CSR kernels), `numpy_etd2`, `mkl_etd2`,
-  `accelerate_etd2`, and CUDA (`src/MCEq/solvers/`). `config.kernel_config =
-  "auto"` takes MKL if installed, else `cpu_etd2`.
+  are `cpu_etd2` (compiled CSR kernels, the `"auto"` default), `mkl_etd2`
+  (optional; `"auto"` default on Windows) and CUDA (`src/MCEq/solvers/`).
 - **Resonance approximation retired** — short-lived resonances are handled by
   the integrator directly; no `hybrid`/resonance-approx code paths remain.
 - **Location-centered MSIS atmospheres** with azimuth dependence and
@@ -83,14 +82,14 @@ under `docs/` (Sphinx).
 1. `src/MCEq/core.py` — `MCEqRun`, the user-facing class: builds the system
    from the HDF5 DB, owns interaction/decay matrices, orchestrates solving;
    `src/MCEq/batch.py` adds the batched and full-sky solves.
-2. `src/MCEq/config/` — module-level configuration; `detect.py` probes MKL,
-   CUDA and Accelerate.
+2. `src/MCEq/config/` — module-level configuration; `detect.py` probes the
+   compiled kernels, MKL and CUDA.
 3. `src/MCEq/data/` — HDF5 backend (`HDF5Backend`, `Interactions`, `Decays`,
    `InteractionCrossSections`, `ContinuousLosses`), model equivalences, DB download.
 4. `src/MCEq/particlemanager.py` — `ParticleManager`/`MCEqParticle`: particle
    properties and matrix-index mapping (uses `particletools`).
 5. `src/MCEq/operators/` — matrix assembly and the compiled operator;
-   `src/MCEq/solvers/` — ETD2 step loop and backends (numpy/MKL/Accelerate/CUDA).
+   `src/MCEq/solvers/` — ETD2 step loop and backends (CPU/MKL/CUDA).
 6. `src/MCEq/geometry/` — atmospheres (`density_profiles.py`, `msis21.py`),
    `target.py`, `geometry.py`, `atmosphere_parameters.py`, geomagnetic
    `cutoff.py`; the C extensions `nrlmsise00/` and `corsikaatm/` are built via

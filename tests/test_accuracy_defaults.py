@@ -75,7 +75,7 @@ def test_call_and_config_overrides_survive_automatic_selection(monkeypatch):
         ("cuda_etd2", True, True, 0.1, np.float64, False),
         ("cuda_etd2", False, False, 0.1, np.float32, False),
         ("cuda_etd2", True, False, 0.1, np.float32, False),
-        ("numpy_etd2", True, True, 0.1, np.float32, False),
+        ("cpu_etd2", True, True, 0.1, np.float32, False),
     ],
 )
 def test_precision_warning_is_informative(
@@ -103,7 +103,7 @@ def test_precision_warning_is_informative(
         ("CUDA", 32, None, np.float32),
         ("cuda_etd2", 64, None, np.float64),
         ("cuda_etd2", 32, np.float64, np.float64),
-        ("numpy_etd2", 32, None, np.float64),
+        ("cpu_etd2", 32, None, np.float64),
         ("mkl_etd2", 32, np.float32, np.float32),
     ],
 )

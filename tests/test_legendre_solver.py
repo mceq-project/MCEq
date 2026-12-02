@@ -73,7 +73,7 @@ def _secant_ops():
     )
 
 
-def _solve(s, sec_ops, ri, X, phi0, nsteps=4000, backend="numpy", fp=64):
+def _solve(s, sec_ops, ri, X, phi0, nsteps=4000, backend="cpu", fp=64):
     """``nsteps`` equal steps over ``X``; ``X`` and ``ri`` of shape ``(K,)``
     give one path per lane of a ``(dim, K)`` state."""
     dX = np.multiply.outer(np.ones(nsteps), np.asarray(X) / nsteps)
@@ -93,22 +93,17 @@ def _solve(s, sec_ops, ri, X, phi0, nsteps=4000, backend="numpy", fp=64):
     return sol
 
 
-@pytest.mark.parametrize("backend", ["numpy", "mkl", CUDA])
+@pytest.mark.parametrize("backend", ["cpu", "mkl", CUDA])
 def test_paraxial_route_matches_expm(system, backend):
     if backend == "mkl" and not config.has_mkl:
         pytest.skip("MKL runtime not available")
     phi0 = np.random.default_rng(1).random(N_K * N)
     ref = _reference(system, 0.7, np.eye(N_K * N), 1.5, phi0)
-    try:
-        sol = _solve(system, None, 0.7, 1.5, phi0, backend=backend)
-    except (OSError, RuntimeError) as exc:
-        if backend == "cuda":
-            raise
-        pytest.skip(f"{backend} unavailable: {exc}")
+    sol = _solve(system, None, 0.7, 1.5, phi0, backend=backend)
     np.testing.assert_allclose(sol, ref, rtol=2e-6, atol=1e-9)
 
 
-@pytest.mark.parametrize("backend", ["numpy", CUDA])
+@pytest.mark.parametrize("backend", ["cpu", CUDA])
 def test_coupled_route_matches_expm(system, backend):
     ops = _secant_ops()
     T = np.zeros((N_K, N_K))
@@ -130,7 +125,7 @@ def test_coupled_route_matches_expm(system, backend):
     assert 3.5 < err[0] / err[1] < 4.5
 
 
-@pytest.mark.parametrize("backend", ["numpy", CUDA])
+@pytest.mark.parametrize("backend", ["cpu", CUDA])
 def test_coupled_route_in_a_rotated_basis(system, backend):
     """The step is exact in any real basis of ``S_P``: rotating two
     eigenvectors into each other (as for the ``[Re v, Im v]`` plane of a
@@ -152,7 +147,7 @@ def test_coupled_route_in_a_rotated_basis(system, backend):
     assert np.abs(sol / ref - 1).max() < 1e-4
 
 
-@pytest.mark.parametrize("backend", ["numpy", CUDA])
+@pytest.mark.parametrize("backend", ["cpu", CUDA])
 def test_without_removal_the_band_split_is_neutral(system, backend):
     """mode_mix = identity reproduces the unsplit operator int_m = hadr + band."""
     eye = SimpleNamespace(M=np.eye(N_D), n_D=N_D, N=N)
@@ -184,8 +179,8 @@ def test_without_removal_the_band_split_is_neutral(system, backend):
     "K, per_lane", [(1, False), (8, False), (8, True), (3, True), (64, True)]
 )
 @pytest.mark.parametrize("fp", [64, 32])
-def test_cuda_matches_numpy(system, coupled, K, per_lane, fp):
-    """CUDA against numpy at the same precision, relative to each column's
+def test_cuda_matches_cpu(system, coupled, K, per_lane, fp):
+    """CUDA against the CPU backend at the same precision, relative to each column's
     peak: one shared path or one path per lane, tuned (1, 8, 64) and untuned
     (3) lane maps of the SpMM kernels. At fp32 the coupled route's own
     rounding is 1.2-1.8e-4 of the peak on both backends (against fp64), so
@@ -199,7 +194,7 @@ def test_cuda_matches_numpy(system, coupled, K, per_lane, fp):
     )
     ref, got = (
         _solve(system, ops, ri, X, phi0, nsteps=400, backend=b, fp=fp)
-        for b in ("numpy", "cuda")
+        for b in ("cpu", "cuda")
     )
     assert np.isfinite(got).all()
     tol = {64: 1e-12, 32: 5e-5 if coupled else 1e-5}[fp]
@@ -235,7 +230,7 @@ def test_cuda_band_is_uploaded_with_the_operator(system, monkeypatch):
     assert np.isfinite(sol).all()
 
 
-@pytest.mark.parametrize("backend", ["numpy", "cpu", "mkl"])
+@pytest.mark.parametrize("backend", ["cpu", "mkl"])
 def test_step_loop_runs_openblas_serial_on_host(system, backend, monkeypatch):
     """Inside the step loop of a host backend OpenBLAS runs at one thread and
     MKL keeps its pool; the pools after the loop are untouched."""
@@ -273,10 +268,7 @@ def test_step_loop_runs_openblas_serial_on_host(system, backend, monkeypatch):
         before = ThreadpoolController().info()
         if not threads(before, "openblas"):
             pytest.skip("numpy is not linked against OpenBLAS")
-        try:
-            _solve(system, None, 0.7, 0.1, phi0, nsteps=3, backend=backend)
-        except (OSError, RuntimeError) as exc:
-            pytest.skip(f"{backend} unavailable: {exc}")
+        _solve(system, None, 0.7, 0.1, phi0, nsteps=3, backend=backend)
         after = ThreadpoolController().info(), mkl_threads()
     assert threads(seen[0][0], "openblas") == {1}
     assert seen[0][1] == after[1]

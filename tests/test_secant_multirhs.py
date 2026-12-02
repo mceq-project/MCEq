@@ -113,7 +113,7 @@ def _single_axis_columns(problem, paths, sec_ops):
             problem["dec_m"],
             problem["phi0"][:, rhs],
             [],
-            backend="numpy",
+            backend="cpu",
             sec_ops=sec_ops,
         )
         out.append(col)
@@ -178,9 +178,7 @@ def test_secant_layout_and_split(secant_48mode_problem):
 
 
 @pytest.mark.parametrize("operator_scale", [0.7, 1.0])
-def test_numpy_secant_multirhs_matches_repeated_single(
-    secant_48mode_problem, operator_scale
-):
+def test_secant_multirhs_matches_repeated_single(secant_48mode_problem, operator_scale):
     p = secant_48mode_problem
     ops = _secant_ops(p["n_k"], operator_scale)
     snapshots = [1, 5]
@@ -193,7 +191,7 @@ def test_numpy_secant_multirhs_matches_repeated_single(
         p["dec_m"],
         p["phi0"],
         snapshots,
-        backend="numpy",
+        backend="cpu",
         sec_ops=ops,
     )
 
@@ -208,7 +206,7 @@ def test_numpy_secant_multirhs_matches_repeated_single(
             p["dec_m"],
             p["phi0"][:, rhs],
             snapshots,
-            backend="numpy",
+            backend="cpu",
             sec_ops=ops,
         )
         reference.append(col)
@@ -222,7 +220,7 @@ def test_numpy_secant_multirhs_matches_repeated_single(
     assert np.count_nonzero(batched[:, 2]) == 0
 
 
-def test_numpy_secant_carousel_matches_independent_paths(
+def test_secant_carousel_matches_independent_paths(
     secant_48mode_problem,
 ):
     p = secant_48mode_problem
@@ -238,7 +236,7 @@ def test_numpy_secant_carousel_matches_independent_paths(
         p["dec_m"],
         phi_initial,
         [],
-        backend="numpy",
+        backend="cpu",
         sec_ops=ops,
         schedule=schedule,
         phi0_per_pixel=p["phi0"],
@@ -253,11 +251,11 @@ def test_numpy_secant_carousel_matches_independent_paths(
 
 
 @pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
-def test_mkl_secant_multirhs_and_carousel_match_numpy(secant_48mode_problem):
+def test_mkl_secant_multirhs_and_carousel_match_cpu(secant_48mode_problem):
     p = secant_48mode_problem
     ops = _secant_ops(p["n_k"])
     nsteps = len(p["dX"])
-    numpy_shared, _ = solve_etd2(
+    cpu_shared, _ = solve_etd2(
         nsteps,
         p["dX"],
         p["rho_inv"],
@@ -265,7 +263,7 @@ def test_mkl_secant_multirhs_and_carousel_match_numpy(secant_48mode_problem):
         p["dec_m"],
         p["phi0"],
         [],
-        backend="numpy",
+        backend="cpu",
         sec_ops=ops,
     )
     mkl_shared, _ = solve_etd2(
@@ -279,7 +277,7 @@ def test_mkl_secant_multirhs_and_carousel_match_numpy(secant_48mode_problem):
         backend="mkl",
         sec_ops=ops,
     )
-    np.testing.assert_allclose(mkl_shared, numpy_shared, rtol=RTOL, atol=ATOL)
+    np.testing.assert_allclose(mkl_shared, cpu_shared, rtol=RTOL, atol=ATOL)
 
     dX_c, rho_c, phi_initial, schedule = _carousel_inputs(p, K_pipe=2)
     mkl_carousel = solve_etd2(
@@ -336,7 +334,7 @@ def test_cuda_secant_multirhs_and_carousel_backend_parity(
         p["dec_m"],
         p["phi0"],
         [],
-        backend="numpy",
+        backend="cpu",
         sec_ops=ops,
     )
     np.testing.assert_allclose(cuda_shared, numpy_shared, rtol=2e-11, atol=2e-12)
@@ -408,18 +406,12 @@ def test_resolve_secant_tri_state():
     # apply_off binding, and fp32 is a dtype the backends carry. The fp32
     # combination is pinned end to end by
     # ``test_host_secant_fp32_matches_cuda_fp32``.
-    for kernel in (
-        "numpy_etd2",
-        "cpu_etd2",
-        "mkl_etd2",
-        "accelerate_etd2",
-        "cuda_etd2",
-    ):
+    for kernel in ("cpu_etd2", "mkl_etd2", "cuda_etd2"):
         assert _resolve_for("auto", kernel) == {"marker": True}
         assert _resolve_for(True, kernel) == {"marker": True}
     # 1D databases and explicit False stay paraxial without building.
-    assert _resolve_for("auto", "numpy_etd2", is_2d=False) is None
-    assert _resolve_for(False, "numpy_etd2") is None
+    assert _resolve_for("auto", "cpu_etd2", is_2d=False) is None
+    assert _resolve_for(False, "cpu_etd2") is None
 
 
 @pytest.mark.skipif(not _cuda_available(), reason="CUDA/CuPy not available")
@@ -482,7 +474,7 @@ def _per_block_max_rel(ref, new, n_k, N, floor=1e-12):
 @pytest.mark.parametrize(
     "backend",
     [
-        "numpy",
+        "cpu",
         pytest.param(
             "mkl",
             marks=pytest.mark.skipif(not config.has_mkl, reason="MKL not available"),

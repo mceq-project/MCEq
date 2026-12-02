@@ -1149,7 +1149,7 @@ class MCEqRun(BatchSolver):
         return np.asarray(sol, dtype=np.dtype(dtype))
 
     def close(self):
-        """Release backend resources (MKL handles, Accelerate slots, GPU
+        """Release backend resources (kernel buffers, MKL handles, GPU
         buffers); the next solve rebuilds them."""
         for be in self.__dict__.pop("_backend_cache", {}).values():
             try:

@@ -114,11 +114,6 @@ def test_no_error_when_old_db_absent(tmp_path, monkeypatch):
         download.ensure_db_available(cfg)  # must not raise
 
 
-# ---------------------------------------------------------------------------
-# MKL library load
-# ---------------------------------------------------------------------------
-
-
 class PreFspathCDLL:
     """``ctypes.CDLL.__init__`` as CPython < 3.12 has it, on Windows.
 
@@ -217,7 +212,7 @@ def test_default_thread_count_honours_the_environment(env, expected):
     }
     clean.update(env)
     out = subprocess.run(
-        [sys.executable, "-c", "from MCEq import config; print(config.mkl_threads)"],
+        [sys.executable, "-c", "from MCEq import config; print(config.threads)"],
         env=clean,
         capture_output=True,
         text=True,
@@ -226,3 +221,32 @@ def test_default_thread_count_honours_the_environment(env, expected):
     if expected is None:
         expected = min(16, cfg._available_cpus())
     assert int(out) == expected
+
+
+@pytest.mark.parametrize(
+    ("platform", "mkl", "expected"),
+    [
+        ("linux", True, "cpu_etd2"),
+        ("darwin", False, "cpu_etd2"),
+        ("win32", True, "mkl_etd2"),
+        ("win32", False, "cpu_etd2"),
+    ],
+)
+def test_auto_kernel_order(monkeypatch, platform, mkl, expected):
+    """``"auto"`` prefers the CPU kernels, except on Windows, where they run
+    on one thread and MKL comes first when installed."""
+    from MCEq.config import detect
+
+    monkeypatch.setattr(detect.sys, "platform", platform)
+    monkeypatch.setattr(detect, "has_mkl", lambda: mkl)
+    monkeypatch.setattr(detect, "has_cpu_kernels", lambda: True)
+    assert detect.resolve_kernel("auto") == expected
+
+
+@pytest.mark.parametrize(
+    "name", ["numpy", "numpy_etd2", "accelerate", "accelerate_etd2"]
+)
+def test_v1_kernel_names_select_cpu(name):
+    from MCEq.config import detect
+
+    assert detect.resolve_kernel(name) == "cpu_etd2"

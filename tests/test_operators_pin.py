@@ -4,7 +4,7 @@
 * that ``op_matrix`` is built in ``MatrixBuilder.__init__`` and nowhere else,
   so ``regenerate_matrices()`` alone does not pick up a stencil change;
 * that every assembly path returns a *canonical* CSR — the one property a
-  checksum cannot see, and the one MKL and cuSPARSE handles depend on;
+  checksum cannot see, and the one cuSPARSE handles depend on;
 * that rebuilding the operators on one run gives the same operator as a
   fresh ``MCEqRun``;
 * the two-term invariant ``int_m == int_m_hadr + dEdx_band`` and the two

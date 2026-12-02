@@ -1,4 +1,4 @@
-"""Platform, MKL, CUDA and Accelerate detection and kernel resolution, probed on first use and cached."""
+"""Compiled-kernel, MKL and CUDA detection and kernel resolution, probed on first use and cached."""
 
 from __future__ import annotations
 
@@ -11,30 +11,33 @@ import sys
 
 #: Solver kernels and the capability each needs.
 KERNELS = {
-    "accelerate_etd2": "has_accelerate",
-    "mkl_etd2": "has_mkl",
     "cpu_etd2": "has_cpu_kernels",
-    "numpy_etd2": None,
+    "mkl_etd2": "has_mkl",
     "cuda_etd2": "has_cuda",
 }
 
 #: Short names accepted for the kernels above.
 ALIASES = {
-    "accelerate": "accelerate_etd2",
-    "mkl": "mkl_etd2",
-    "cuda": "cuda_etd2",
-    "numpy": "numpy_etd2",
     "cpu": "cpu_etd2",
+    "cuda": "cuda_etd2",
+    "numpy": "cpu_etd2",
+    "numpy_etd2": "cpu_etd2",
+    "mkl": "mkl_etd2",
+    "accelerate": "cpu_etd2",
+    "accelerate_etd2": "cpu_etd2",
 }
 
 #: Order "auto" tries. CUDA is never chosen automatically: creating a GPU
 #: context is slow and a matching cupy build may be missing.
-AUTO_ORDER = ("mkl_etd2", "cpu_etd2", "numpy_etd2")
+AUTO_ORDER = ("cpu_etd2", "mkl_etd2")
+
+#: The order on Windows, where ``cpu_etd2`` is built without OpenMP (MSVC)
+#: and runs on one thread.
+AUTO_ORDER_WINDOWS = ("mkl_etd2", "cpu_etd2")
 
 _UNAVAILABLE = {
     "has_cuda": "CUDA unavailable. Make sure cupy is installed and a device is visible.",
     "has_mkl": "MKL unavailable. Make sure Intel MKL is installed.",
-    "has_accelerate": "Accelerate unavailable. Only on MacOS.",
     "has_cpu_kernels": "The compiled ETD2 kernels are missing; reinstall MCEq.",
 }
 
@@ -73,11 +76,6 @@ def has_cpu_kernels():
 
 
 @functools.cache
-def has_accelerate():
-    return "macOS" in platform.platform()
-
-
-@functools.cache
 def has_cuda():
     """True if cupy imports and sees at least one device."""
     if importlib.util.find_spec("cupy") is None:
@@ -90,10 +88,6 @@ def has_cuda():
         return False
 
 
-def _available(capability):
-    return capability is None or globals()[capability]()
-
-
 def resolve_kernel(requested):
     """Map a `kernel_config` value onto the kernel that will actually run.
 
@@ -101,15 +95,16 @@ def resolve_kernel(requested):
     """
     name = ALIASES.get(str(requested).lower(), str(requested).lower())
     if name == "auto":
-        for candidate in AUTO_ORDER:
-            if _available(KERNELS[candidate]):
+        order = AUTO_ORDER_WINDOWS if sys.platform == "win32" else AUTO_ORDER
+        for candidate in order:
+            if globals()[KERNELS[candidate]]():
                 return candidate
-        return "numpy_etd2"
+        raise Exception(_UNAVAILABLE["has_cpu_kernels"])
     if name not in KERNELS:
         raise Exception(
             f"Unsupported integrator setting '{requested}'. "
             f"Choose one of: {', '.join(KERNELS)}."
         )
-    if not _available(KERNELS[name]):
+    if not globals()[KERNELS[name]]():
         raise Exception(_UNAVAILABLE[KERNELS[name]])
     return name

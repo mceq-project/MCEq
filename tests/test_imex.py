@@ -344,7 +344,7 @@ def test_mceqrun_imex_2d_matches_etd2(monkeypatch):
         "e_max": 1e2,
         "muon_multiple_scattering": True,
         "secant_theta_transport": "require",
-        "kernel_config": "numpy_etd2",
+        "kernel_config": "cpu_etd2",
     }.items():
         monkeypatch.setattr(config, name, value)
     mceq = MCEqRun(
