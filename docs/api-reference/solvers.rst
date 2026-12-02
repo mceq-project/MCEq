@@ -52,17 +52,14 @@ The solver is layered like the matrix build:
    layout when the sec(θ) transport is on), the layout itself, and the
    coupling operators. It is host-only and backend-agnostic; every backend
    sums the same products in the same order.
-3. :func:`make_backend` binds the compiled operator to the library of a
-   kernel: :func:`numpy_backend` (scipy CSR SpMM), :func:`mkl_backend` (MKL
-   sparse BLAS handles) and :func:`accelerate_backend` (Apple Accelerate
-   sparse handles), the latter two row-major SpMM over the ``(dim, K)``
-   state, or :class:`CudaBackend` (one CSR SpMM kernel for both operators,
-   which keeps the sparsity pattern shared by the Legendre modes once). The
-   backend owns the handles or device buffers and executes the stages of
-   the step on its array module; nothing else differs between backends. On
-   the host the sparse product is one ``apply_off`` binding per library:
-   ``ScipyApplyOff``, and ``MklApplyOff`` and ``SpaccApplyOff`` on the shared
-   ctypes binding ``CtypesApplyOff``.
+3. :func:`make_backend` binds the compiled operator to a kernel:
+   :func:`cpu_backend` (the compiled CSR kernel ``CsrApplyOff`` over the
+   row-major ``(dim, K)`` state, both operators in one row pass, and the
+   compiled step stages, on ``config.threads`` workers) or
+   :class:`CudaBackend` (one CSR SpMM kernel for both operators, which keeps
+   the sparsity pattern shared by the Legendre modes once). The backend owns
+   its buffers and executes the stages of the step on its array module;
+   nothing else differs between backends.
 4. :func:`etd2_driver` is the one step loop. It runs the single-axis solve
    (``K = 1``), the shared-path multi-RHS solve (``(dim, K)`` state, one
    path) and the LPT carousel (``(nsteps, K)`` per-lane paths with harvest /
@@ -93,12 +90,10 @@ Caching and kernel selection
 :class:`MCEq.core.MCEqRun` caches one compiled operator per (matrices,
 coupling) and one backend per (kernel, state dtype, coupling, operator
 dtype); ``close()`` releases them. ``kernel_config`` selects the backend:
-``numpy_etd2`` (always available), ``mkl_etd2`` (Linux/Windows when
-``libmkl_rt`` is found), ``accelerate_etd2`` (macOS) and ``cuda_etd2``
-(explicit opt-in only). ``"auto"`` tries Accelerate, MKL and numpy, in that
-order. Every kernel runs :func:`etd2_driver`, so every route (single axis,
-multi-RHS, the LPT carousel, the sec(θ) coupling) is available on all four,
-in fp64 and fp32, in any combination.
+``cpu_etd2`` (the ``"auto"`` default) or ``cuda_etd2`` (explicit opt-in
+only). Both run :func:`etd2_driver`, so every route (single axis, multi-RHS,
+the LPT carousel, the sec(θ) coupling) is available on both, in fp64 and
+fp32, in any combination.
 
 :func:`solve_etd2` compiles the operator, binds the backend named by
 ``backend=`` and runs the driver, releasing the handles it created.
@@ -108,11 +103,9 @@ from :func:`make_backend`.
 Sparse storage
 ==============
 
-The off-diagonals are CSR on every backend. MKL and Accelerate run a
-row-major SpMM over the C-ordered ``(dim, K)`` state. Accelerate is called
-with ``ldb = ldc = K`` on the driver's own buffers; it accumulates without a
-beta, so an overwritten output is zeroed first. At ``K = 1`` both libraries
-run the SpMV.
+The off-diagonals are CSR on every backend. On the host the kernel walks the
+C-ordered ``(dim, K)`` state in column chunks of 8, 4, 2 and 1 over row
+blocks balanced by nonzeros; at ``K = 1`` it runs an SpMV.
 
 Reference/API
 =============

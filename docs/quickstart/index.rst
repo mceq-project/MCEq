@@ -16,15 +16,8 @@ The installation via PyPi is the simplest method
    pip install MCEq
 
 Calculations run on MCEq's compiled multithreaded CPU kernels
-(``"cpu_etd2"``) on every platform. On Linux and Windows MCEq uses Intel MKL
-for the sparse products instead if its runtime library ``libmkl_rt`` is
-installed in the Python environment, for example by
-
-.. code-block::
-
-    pip install mkl
-
-More speed-up can be achieved on an NVIDIA GPU through the cupy library,
+(``"cpu_etd2"``) on every platform; ``config.set_threads(n)`` sets their
+thread count. More speed-up can be achieved on an NVIDIA GPU through the cupy library,
 selected with ``config.kernel_config = "cuda_etd2"`` (never chosen by ``"auto"``).
 To install MCEq with cupy for CUDA 12 (any driver from 525 on) or for a
 CUDA 13 driver and toolkit

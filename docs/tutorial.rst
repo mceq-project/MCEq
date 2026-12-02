@@ -42,11 +42,9 @@ The solver is launched for the current set of parameters by::
 
 The integrator is an exponential time-differencing scheme of second order
 (ETD2). Its implementation is selected with ``config.kernel_config``:
-``"cpu_etd2"`` (MCEq's compiled kernels), ``"numpy_etd2"``, ``"mkl_etd2"``,
-``"accelerate_etd2"`` (macOS) or ``"cuda_etd2"`` (NVIDIA GPU through cupy);
-the short names ``"cpu"``, ``"numpy"``, ``"mkl"``, ``"accelerate"`` and
-``"cuda"`` are accepted. The default ``"auto"`` takes MKL if it is installed,
-else the compiled CPU kernels. CUDA is used only when selected explicitly::
+``"cpu_etd2"`` (MCEq's compiled kernels, the default ``"auto"``) or
+``"cuda_etd2"`` (NVIDIA GPU through cupy); the short names ``"cpu"`` and
+``"cuda"`` are accepted. CUDA is used only when selected explicitly::
 
     from MCEq import config
     config.kernel_config = "cuda"

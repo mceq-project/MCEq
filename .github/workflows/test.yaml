@@ -27,7 +27,7 @@ jobs:
   # Two tiers, chosen by event:
   #
   #   pull_request (without the `full-ci` label)  5 jobs: Linux x86 at both ends
-  #     of the supported Python range, macOS arm64, Windows x86 (the mkl path)
+  #     of the supported Python range, macOS arm64, Windows x86
   #     and Linux arm64.
   #   push to main, the weekly schedule, workflow_dispatch and PRs labelled
   #   `full-ci`  every image at the oldest and newest Python (16 jobs).
