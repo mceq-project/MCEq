@@ -2648,8 +2648,10 @@ def test_csr_apply_off_matches_scipy(monkeypatch, dtype, K, threads, per_lane):
 @pytest.mark.parametrize("shape", ["shared", "lanes", "lane_diagonals"])
 def test_c_diag_factors_match_numpy(monkeypatch, shape):
     """The C diagonal factors equal :func:`MCEq.solvers.numerics.diagonal_factors`
-    up to the last bit of exp (libm vs numpy's SIMD exp) across both Taylor
-    branches, with a lane at ``h == 0``."""
+    across both Taylor branches, with a lane at ``h == 0``. libm's exp and
+    numpy's SIMD exp may differ in the last bit; ``e^z - 1`` near the Taylor
+    switch amplifies that by about ``1/|z|`` in phi1 and phi2, below the
+    truncation error of the formula table."""
 
     from MCEq.solvers import numerics
     from MCEq.solvers.backends.host import HostBackend
@@ -2675,4 +2677,5 @@ def test_c_diag_factors_match_numpy(monkeypatch, shape):
     got = numerics.step_buffers(bshape)
     be._diagonal_factors(h, ri, got)
     for name in ("eD", "phi1", "phi2"):
-        np.testing.assert_allclose(got[name], ref[name], rtol=5e-16, atol=0)
+        rtol = 5e-16 if name == "eD" else 1e-11
+        np.testing.assert_allclose(got[name], ref[name], rtol=rtol, atol=0)
