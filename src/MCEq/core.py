@@ -1092,9 +1092,6 @@ class MCEqRun(BatchSolver):
         sol, grid_sol = solvers.etd2_driver(
             nsteps, dX, rho_inv, be, phi0, grid_idcs, **kw
         )
-        if dtype != np.float64:
-            sol = sol.astype(dtype)
-            grid_sol = grid_sol.astype(dtype)
         return sol, grid_sol
 
     def _run_imex(
@@ -1146,7 +1143,7 @@ class MCEqRun(BatchSolver):
             phi0_per_pixel=phi0_per_pixel,
             col_scale=col_scale,
         )
-        return np.asarray(sol, dtype=np.dtype(dtype))
+        return sol
 
     def close(self):
         """Release backend resources (MKL handles, Accelerate slots, GPU
