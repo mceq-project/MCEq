@@ -581,7 +581,13 @@ def test_solve_batch_dtype_float32(kernel):
         sol_f64 = mceq.solve_batch(phi0_multi).sol
         sol_f32 = mceq.solve_batch(phi0_multi, dtype=np.float32).sol
         assert sol_f64.dtype == np.float64
-        assert sol_f32.dtype == np.float32
+        assert sol_f32.dtype == np.float64  # unscaled in fp64
+        # a state below the fp32 range survives the unscaling
+        tiny_f64 = mceq.solve_batch(1e-30 * phi0_multi).sol
+        tiny_f32 = mceq.solve_batch(1e-30 * phi0_multi, dtype=np.float32).sol
+        big = np.abs(tiny_f64) > 1e-12 * np.abs(tiny_f64).max()
+        assert np.any(np.abs(tiny_f64[big]) < 1e-38)
+        np.testing.assert_allclose(tiny_f32[big], tiny_f64[big], rtol=1e-4)
 
         assert np.isfinite(sol_f64).all() and np.isfinite(sol_f32).all()
         layout = flux_metric.Layout(
