@@ -299,7 +299,7 @@ class TangentSources:
 
 class LevelSweep:
     """Exact solve of the lower part of ``I - c J`` (``J`` the implicit part): the GMRES preconditioner
-    (:ref:`imex-sweep`).
+    (:ref:`preconditioner <imex-sweep>`).
 
     The transfer graph of the implicit part (column feeds row) is cut into strongly connected components, taken in
     topological order, with the states inside a component in descending total energy. The entries inside a
@@ -386,7 +386,7 @@ class LevelSweep:
         return perm, list(zip(bounds[:-1].tolist(), bounds[1:].tolist()))
 
     def prepare(self, c, ri):
-        """Set the step: ``c = gamma h`` and inverse density ``ri`` (:ref:`imex-sweep`)."""
+        """Set the step: ``c = gamma h`` and inverse density ``ri`` (:ref:`preconditioner <imex-sweep>`)."""
         xp, op = self.xp, self.op
         d = (op.d_int + ri * op.d_dec).T[
             xp.asarray(self.perm)

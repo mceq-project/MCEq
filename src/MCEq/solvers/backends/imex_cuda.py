@@ -1,4 +1,4 @@
-"""CUDA kernels of the IMEX level sweep (:class:`MCEq.solvers.imex.LevelSweep`, :ref:`imex-sweep`), with the
+"""CUDA kernels of the IMEX level sweep (:class:`MCEq.solvers.imex.LevelSweep`, :ref:`preconditioner <imex-sweep>`), with the
 letters of the host kernel ``imex_sweep.c``: p (mixed group), q (band), z, u = T_P z, y = K^-1 u, X and Xs.
 
 Per level two launches: ``imex_gather`` sums the products of every row's entries with the solved operand in chunks

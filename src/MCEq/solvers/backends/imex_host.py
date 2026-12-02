@@ -1,4 +1,4 @@
-"""The IMEX level sweep (:class:`MCEq.solvers.imex.LevelSweep`, :ref:`imex-sweep`)
+"""The IMEX level sweep (:class:`MCEq.solvers.imex.LevelSweep`, :ref:`preconditioner <imex-sweep>`)
 on the host: the ``imex_sweep_f64`` kernel of :mod:`MCEq.solvers._kernels.etd2`,
 threaded over the states of a level on ``config.threads`` workers."""
 

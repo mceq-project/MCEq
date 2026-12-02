@@ -400,7 +400,7 @@ Both systems are solved by GMRES to a relative residual of 1e-8,
 preconditioned by :class:`~MCEq.solvers.imex.LevelSweep`: a forward
 substitution over the transfer graph of :math:`J` that drops the few entries
 pointing up in energy, with dense :math:`n_P \times n_P` blocks for the
-sec(θ) coupling in 2D (`Preconditioner`_).
+sec(θ) coupling in 2D (preconditioner below).
 
 .. _imex-sweep:
 
