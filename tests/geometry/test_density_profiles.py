@@ -171,6 +171,20 @@ def test_corsika_depth_and_inverse_functions():
     assert len(thickl) == 5
 
 
+@pytest.mark.parametrize("theta", [0.0, 60.0, 89.0])
+def test_r_X2rho_scalar_matches_spline(theta):
+    """The scalar form agrees with the spline to rounding on X >= 0, the
+    extrapolation beyond max_X included, and is rebuilt with the spline."""
+    atm = dp.CorsikaAtmosphere("BK_USStd", None)
+    atm.set_theta(theta)
+    X = np.r_[0.0, np.geomspace(1e-9, atm.max_X, 3000), atm.max_X + 0.5]
+    f = atm.r_X2rho_scalar()
+    assert atm.r_X2rho_scalar() is f
+    np.testing.assert_allclose([f(x) for x in X], atm.r_X2rho(X), rtol=1e-14)
+    atm.set_theta(30.0)
+    assert atm.r_X2rho_scalar() is not f
+
+
 def test_isothermal_mass_overburden():
     atm = dp.IsothermalAtmosphere("Unknown", None)
     h = np.linspace(0, 5e5, 10)

@@ -74,14 +74,18 @@ def test_the_sampled_height_really_goes_negative():
 def test_the_base_tail_hands_the_negative_height_to_get_density():
     """``EarthsAtmosphere.calculate_density_spline`` does not clamp.
 
-    The tail wraps ``self.get_density(self.geom.h(dl, thrad))`` in
-    ``np.vectorize`` with no floor, so a negative sample reaches the density
-    model. Pinned by watching the argument.
+    The tail passes ``self.geom.h(dl, thrad)`` to ``_density_profile`` (one
+    ``get_density`` per sample in the base class, one C call for CORSIKA)
+    with no floor, so a negative sample reaches the density model. Pinned
+    by watching the argument.
     """
     atm = dp.CorsikaAtmosphere("BK_USStd", None)
     seen: list[float] = []
-    real = atm.get_density
-    atm.get_density = lambda h, _r=real, _s=seen: (_s.append(float(h)), _r(h))[1]
+    real = atm._density_profile
+    atm._density_profile = lambda h, _r=real, _s=seen: (
+        _s.extend(np.asarray(h, dtype=float).tolist()),
+        _r(h),
+    )[1]
     try:
         negative = [
             theta
@@ -89,10 +93,10 @@ def test_the_base_tail_hands_the_negative_height_to_get_density():
             if _set_theta_and_min(atm, theta, seen) < 0
         ]
     finally:
-        del atm.get_density
+        del atm._density_profile
 
     assert negative, (
-        "no negative height reached CorsikaAtmosphere.get_density over "
+        "no negative height reached CorsikaAtmosphere._density_profile over "
         f"{CLAMP_SCAN_DEG} deg. Either the base tail acquired a clamp — say so "
         "and update the environment golden — or the geometry no longer "
         "undershoots the observation level."

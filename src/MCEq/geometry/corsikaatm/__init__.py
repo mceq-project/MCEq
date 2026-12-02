@@ -2,7 +2,9 @@
 
 import os
 import sysconfig
-from ctypes import c_double, cdll
+from ctypes import POINTER, c_double, c_int, cdll
+
+import numpy as np
 
 base = os.path.dirname(os.path.abspath(__file__))
 suffix = sysconfig.get_config_var("EXT_SUFFIX")
@@ -31,6 +33,25 @@ def corsika_get_density(h_cm, a, b, c, t, hl):
     return corsika_acc.corsika_get_density(
         c_double(h_cm), a.ctypes, b.ctypes, c.ctypes, t.ctypes, hl.ctypes
     )
+
+
+corsika_acc.corsika_get_density_vec.restype = None
+corsika_acc.corsika_get_density_vec.argtypes = [c_int] + [POINTER(c_double)] * 7
+
+
+def corsika_get_density_vec(h_cm, a, b, c, t, hl):
+    """:func:`corsika_get_density` at every height of the array ``h_cm``."""
+    h = np.ascontiguousarray(h_cm, dtype=np.float64)
+    rho = np.empty_like(h)
+    p = POINTER(c_double)
+    corsika_acc.corsika_get_density_vec(
+        h.size,
+        *(
+            np.ascontiguousarray(x, dtype=np.float64).ctypes.data_as(p)
+            for x in (h, rho, a, b, c, t, hl)
+        ),
+    )
+    return rho
 
 
 def planar_rho_inv(X, cos_theta, a, b, c, t, hl):

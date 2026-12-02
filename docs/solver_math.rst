@@ -228,8 +228,8 @@ while a particle at angle :math:`\theta` to the axis traverses
 (sub-GeV hadrons, muons) the paraxial equations overestimate the wide-angle
 density by that factor. The correction multiplies the flux entering the
 transport operator by :math:`g(\theta) = \min(\sec\theta,
-\sec\theta_{\mathrm{cap}})`, :math:`\theta_{\mathrm{cap}} =`
-``config.secant_theta_cap_deg`` (75°; 0 gives :math:`S = I`), a constant
+\sec\theta_{\max})`, :math:`\theta_{\max} =`
+``config.secant_theta_max_deg`` (75°; 0 gives :math:`S = I`), a constant
 matrix :math:`S = I + T` on the mode index, exact by Gauss-Legendre
 quadrature on the two smooth pieces of :math:`g`
 (:func:`~MCEq.operators.legendre.path_elongation`):
@@ -269,7 +269,7 @@ V^{-1}\mathcal{C}(\Phi)`.
 ``MCEq.operators.secant._canonical_basis`` builds :math:`V` from the
 eigendecomposition of :math:`S_P`. Its eigenvalues must be real within
 :math:`|\mathrm{Im}\,\lambda|/\mathrm{Re}\,\lambda \le 10^{-5}`. Directions
-beyond the cap all see :math:`\sec\theta_\mathrm{cap}`, so :math:`S_P` has a
+beyond :math:`\theta_{\max}` all see :math:`\sec\theta_{\max}`, so :math:`S_P` has a
 large near-degenerate cluster whose LAPACK basis depends on round-off.
 Eigenvalues with consecutive relative gaps below :math:`3\times10^{-5}`
 therefore form one cluster, spanned by the orthonormal invariant subspace of

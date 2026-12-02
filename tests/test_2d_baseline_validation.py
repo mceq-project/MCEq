@@ -46,7 +46,7 @@ _CONFIG_KEYS = (
     "muon_helicity_dependence",
     "muon_multiple_scattering",
     "secant_theta_transport",
-    "secant_theta_cap_deg",
+    "secant_theta_max_deg",
 )
 
 
@@ -77,7 +77,10 @@ def mceq_2d(baseline):
         config.muon_helicity_dependence = bool(baseline["muon_helicity_dependence"])
         config.muon_multiple_scattering = bool(baseline["muon_multiple_scattering"])
         config.secant_theta_transport = str(baseline["secant_theta_transport"])
-        config.secant_theta_cap_deg = float(baseline["secant_theta_cap_deg"])
+        key = "secant_theta_max_deg"
+        if key not in baseline:  # fixtures written before the rename
+            key = "secant_theta_cap_deg"
+        config.secant_theta_max_deg = float(baseline[key])
 
         mceq = MCEqRun(
             interaction_model=str(baseline["interaction_model"]),

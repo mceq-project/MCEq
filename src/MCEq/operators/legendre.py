@@ -82,22 +82,22 @@ def _coupling(l_max, pieces, extra_nodes, n_rows=None):
     return m * ((2 * np.arange(l_max + 1) + 1) / 2)[None, :]
 
 
-def path_elongation(l_max, theta_cap_deg=75.0, extra_nodes=64, n_rows=None):
-    """``G = M[g]`` with ``g = 1 / max(mu, mu_cap)`` on ``[-1, 1]``.
+def path_elongation(l_max, theta_max_deg=75.0, extra_nodes=64, n_rows=None):
+    """``G = M[g]`` with ``g = 1 / max(mu, mu_min)`` on ``[-1, 1]``.
 
     Per unit axis depth a particle at ``theta`` crosses ``sec theta`` more
-    matter, capped at ``theta_cap_deg < 90``. ``g`` is constant below
-    ``mu_cap``, including the backward hemisphere, which the transport keeps
+    matter, capped at ``theta_max_deg < 90``. ``g`` is constant below
+    ``mu_min``, including the backward hemisphere, which the transport keeps
     empty through ``B``; the quadrature is exact there and ``extra_nodes``
     resolve ``1/mu`` above it. ``n_rows`` keeps only the leading rows, each
     against every column ``l' <= l_max``.
     """
-    if not 0 <= theta_cap_deg < 90:
-        raise ValueError(f"theta_cap_deg must be in [0, 90), got {theta_cap_deg}")
-    mu_cap = np.cos(np.radians(theta_cap_deg))
-    pieces = [(-1.0, mu_cap, lambda mu: np.full_like(mu, 1 / mu_cap))]
-    if mu_cap < 1:
-        pieces.append((mu_cap, 1.0, np.reciprocal))
+    if not 0 <= theta_max_deg < 90:
+        raise ValueError(f"theta_max_deg must be in [0, 90), got {theta_max_deg}")
+    mu_min = np.cos(np.radians(theta_max_deg))
+    pieces = [(-1.0, mu_min, lambda mu: np.full_like(mu, 1 / mu_min))]
+    if mu_min < 1:
+        pieces.append((mu_min, 1.0, np.reciprocal))
     return _coupling(l_max, pieces, extra_nodes, n_rows)
 
 

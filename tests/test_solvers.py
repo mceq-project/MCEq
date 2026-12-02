@@ -407,7 +407,13 @@ def test_solve_batch_dtype_float32():
         sol_f64 = mceq.solve_batch(phi0_multi).sol
         sol_f32 = mceq.solve_batch(phi0_multi, dtype=np.float32).sol
         assert sol_f64.dtype == np.float64
-        assert sol_f32.dtype == np.float32
+        assert sol_f32.dtype == np.float64  # unscaled in fp64
+        # a state below the fp32 range survives the unscaling
+        tiny_f64 = mceq.solve_batch(1e-30 * phi0_multi).sol
+        tiny_f32 = mceq.solve_batch(1e-30 * phi0_multi, dtype=np.float32).sol
+        big = np.abs(tiny_f64) > 1e-12 * np.abs(tiny_f64).max()
+        assert np.any(np.abs(tiny_f64[big]) < 1e-38)
+        np.testing.assert_allclose(tiny_f32[big], tiny_f64[big], rtol=1e-4)
 
         assert np.isfinite(sol_f64).all() and np.isfinite(sol_f32).all()
         layout = flux_metric.Layout(
@@ -2356,3 +2362,24 @@ def test_c_diag_factors_match_numpy(monkeypatch, shape):
     for name in ("eD", "phi1", "phi2"):
         rtol = 5e-16 if name == "eD" else 1e-11
         np.testing.assert_allclose(got[name], ref[name], rtol=rtol, atol=0)
+
+
+@pytest.mark.parametrize("theta", [0.0, 60.0, 85.0])
+@pytest.mark.parametrize("eps, dX_max", [(0.03, 5.0), (0.01, 2.0)])
+def test_path_with_scalar_inverse_density_matches_spline_path(theta, eps, dX_max):
+    """The scalar 1/rho of the step loop leaves the steps and snapshot indices
+    unchanged and the step means equal to rounding."""
+    from MCEq.geometry.density_profiles import CorsikaAtmosphere
+    from MCEq.solvers.path import etd2_nonuniform_path
+
+    atm = CorsikaAtmosphere("BK_USStd", None)
+    atm.set_theta(theta)
+    kw = dict(eps=eps, dX_max=dX_max, dX_min=0.01, fd_span=0.01)
+    kw["int_grid"] = np.linspace(0.0, 0.9 * atm.max_X, 7)
+    fast = etd2_nonuniform_path(atm, **kw)
+    atm.r_X2rho_scalar = None
+    ref = etd2_nonuniform_path(atm, **kw)
+    assert fast[0] == ref[0]
+    np.testing.assert_array_equal(fast[3], ref[3])
+    np.testing.assert_allclose(fast[1], ref[1], rtol=1e-9)
+    np.testing.assert_allclose(fast[2], ref[2], rtol=1e-9)
