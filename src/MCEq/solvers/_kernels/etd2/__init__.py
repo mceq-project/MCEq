@@ -48,13 +48,14 @@ etd2_corrector_f64 = _bind("etd2_corrector_f64", POINTER(c_double))
 etd2_predictor_f32 = _bind("etd2_predictor_f32", POINTER(c_float))
 etd2_corrector_f32 = _bind("etd2_corrector_f32", POINTER(c_float))
 
-# out = acc out + A x + ri (B x) on row-major (dim, K) buffers; A, B in CSR
-# with int64 row pointers
+# out = acc out + A x + ri (B x) on row-major (dim, K) buffers; A, B block
+# diagonal over n_k modes of N states, one CSR pattern (int64 row pointers)
+# per matrix and the values of mode l at l * stride
 for _sfx, _fl in (("f64", c_double), ("f32", c_float)):
     _f = getattr(_lib, "csr_apply_off_" + _sfx)
     _f.restype = c_int
-    _f.argtypes = [c_int, POINTER(c_int), c_int]
-    _f.argtypes += [POINTER(c_longlong), POINTER(c_int), POINTER(_fl)] * 2
+    _f.argtypes = [c_int, POINTER(c_int), c_int, c_int, c_int]
+    _f.argtypes += [POINTER(c_longlong), POINTER(c_int), POINTER(_fl), c_longlong] * 2
     _f.argtypes += [POINTER(_fl), c_int, c_int, POINTER(_fl), POINTER(_fl), c_int]
 csr_apply_off_f64, csr_apply_off_f32 = _lib.csr_apply_off_f64, _lib.csr_apply_off_f32
 

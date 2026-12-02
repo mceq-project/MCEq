@@ -31,6 +31,7 @@ __all__ = [
     "CtypesApplyOff",
     "HostBackend",
     "cpu_backend",
+    "mode_pattern",
     "serial_dense_blas",
     "state_dtype",
 ]
@@ -72,6 +73,59 @@ def _kernels():
     return etd2
 
 
+def mode_pattern(mats, n_k):
+    """One CSR pattern for the ``n_k`` diagonal blocks of the sparse
+    matrices ``mats``, each block diagonal over ``n_k`` angular modes of ``N``
+    states (``n_k = 1``: the matrices themselves).
+
+    Returns ``(indptr, indices, values)``: the union of the entries of all
+    matrices and blocks, sorted by row and column (int64, int32), and the
+    values ``(len(mats), n_k, nnz)`` (fp64), zero where an entry is absent.
+    Raises if an entry couples two modes.
+    """
+    dim = mats[0].shape[0]
+    N = dim // n_k
+    canonical = []
+    for m in mats:
+        m = sp.csr_matrix(m, dtype=np.float64)
+        m.sum_duplicates()
+        m.eliminate_zeros()
+        rows = np.repeat(np.arange(dim), np.diff(m.indptr))
+        if n_k > 1 and np.any(rows // N != m.indices // N):
+            raise ValueError("mode_pattern: an entry couples two angular modes")
+        canonical.append(m)
+
+    def block(m, k):
+        lo, hi = m.indptr[k * N], m.indptr[(k + 1) * N]
+        indptr = m.indptr[k * N : (k + 1) * N + 1] - lo
+        return sp.csr_matrix(
+            (m.data[lo:hi], m.indices[lo:hi] - k * N, indptr), shape=(N, N)
+        )
+
+    blocks = [[block(m, k) for k in range(n_k)] for m in canonical]
+    union = sp.csr_matrix((N, N))
+    for b in (b for part in blocks for b in part):
+        union = union + abs(b).sign()
+    union.sum_duplicates()
+    # positions + 1 of the union entries; the elementwise product with a
+    # block keeps exactly the block's entries, in the same order
+    where = sp.csr_matrix(
+        (np.arange(1, union.nnz + 1, dtype=np.float64), union.indices, union.indptr),
+        shape=(N, N),
+    )
+    values = np.zeros((len(mats), n_k, union.nnz))
+    for i, part in enumerate(blocks):
+        for k, b in enumerate(part):
+            pos = where.multiply(abs(b).sign()).tocsr()
+            pos.sum_duplicates()
+            values[i, k, pos.data.astype(np.int64) - 1] = b.data
+    return (
+        np.ascontiguousarray(union.indptr, dtype=np.int64),
+        np.ascontiguousarray(union.indices, dtype=np.int32),
+        values,
+    )
+
+
 #: Nonzeros per row block of :class:`CsrApplyOff`.
 _BLOCK_NNZ = 16384
 
@@ -84,29 +138,24 @@ class CsrApplyOff:
 
     name = "cpu"
 
-    def __init__(self, int_off, dec_off, dtype=np.float64):
+    def __init__(self, int_off, dec_off, dtype=np.float64, n_k=1):
         self.dtype = np.dtype(dtype)
         self._ct = _C_POINTER[self.dtype.type]
         suffix = "f64" if self.dtype == np.float64 else "f32"
         self._fn = getattr(_kernels(), "csr_apply_off_" + suffix)
+        self.n_k, self.N = n_k, int_off.shape[0] // n_k
         csr = []
         for m in (int_off, dec_off):
-            m = sp.csr_matrix(m, dtype=self.dtype)
-            m.sum_duplicates()
-            csr.append(
-                (
-                    np.ascontiguousarray(m.indptr, dtype=np.int64),
-                    np.ascontiguousarray(m.indices, dtype=np.int32),
-                    np.ascontiguousarray(m.data, dtype=self.dtype),
-                )
-            )
+            ptr, ind, (val,) = mode_pattern([m], n_k)
+            csr.append((ptr, ind, np.ascontiguousarray(val, dtype=self.dtype)))
         self._csr = csr
-        # row blocks of about _BLOCK_NNZ nonzeros, balanced by nonzeros + rows
-        dim = int_off.shape[0]
-        work = csr[0][0] + csr[1][0] + np.arange(dim + 1)
-        nblk = int(min(dim, max(256, work[-1] // _BLOCK_NNZ)))
+        # blocks of states of about _BLOCK_NNZ nonzeros over all modes,
+        # balanced by nonzeros + rows
+        N = self.N
+        work = (csr[0][0] + csr[1][0] + np.arange(N + 1)) * n_k
+        nblk = int(min(N, max(256, work[-1] // _BLOCK_NNZ)))
         blk = np.searchsorted(work, np.linspace(0, work[-1], nblk + 1))
-        blk[0], blk[-1] = 0, dim
+        blk[0], blk[-1] = 0, N
         self._blk = np.unique(blk).astype(np.intc)
         self._mats = [self._blk.size - 1, self._blk.ctypes.data_as(POINTER(c_int))]
         for ptr, ind, val in csr:
@@ -114,6 +163,7 @@ class CsrApplyOff:
                 ptr.ctypes.data_as(POINTER(c_longlong)),
                 ind.ctypes.data_as(POINTER(c_int)),
                 val.ctypes.data_as(self._ct),
+                val.shape[1],
             ]
         self._ptrs = {}
 
@@ -162,6 +212,8 @@ class CsrApplyOff:
             nblk,
             blk,
             self.K,
+            self.n_k,
+            self.N,
             *mats,
             self._ri_p,
             int(per_lane),
@@ -290,7 +342,9 @@ class HostBackend:
         if self.op.band_off is not None:
             if self._band is None:
                 empty = sp.csr_matrix(self.op.band_off.shape)
-                self._band = CsrApplyOff(self.op.band_off, empty, self.dtype)
+                self._band = CsrApplyOff(
+                    self.op.band_off, empty, self.dtype, self.op.n_modes
+                )
             self._band.bind(dim, K, nsteps)
 
     def coupling(self):
@@ -422,4 +476,6 @@ class HostBackend:
 def cpu_backend(op, dtype=np.float64):
     """Host backend on the CSR kernel of :mod:`MCEq.solvers._kernels.etd2`."""
     dtype = state_dtype(dtype)
-    return HostBackend(op, CsrApplyOff(op.int_off, op.dec_off, dtype), dtype)
+    return HostBackend(
+        op, CsrApplyOff(op.int_off, op.dec_off, dtype, op.n_modes), dtype
+    )

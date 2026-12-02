@@ -14,7 +14,7 @@ from scipy.sparse.csgraph import connected_components
 
 from MCEq import config
 from MCEq.operators.legendre import backward_removal, dense_count
-from MCEq.solvers.backends.host import CsrApplyOff, serial_dense_blas
+from MCEq.solvers.backends.host import CsrApplyOff, mode_pattern, serial_dense_blas
 from MCEq.solvers.backends.imex_host import HostLevelKernel
 
 #: ARS(2,2,2) coefficients.
@@ -166,9 +166,9 @@ class ImexOperator:
         if xp is np:  # the threaded CSR kernel of the ETD2 extension
             empty = sp.csr_matrix(int_m.shape)
             self._host = {
-                "implicit": CsrApplyOff(self.int_imp, self.dec_off),
-                "int_exp": CsrApplyOff(self.int_exp, empty),
-                "band_off": CsrApplyOff(self.band_off, empty),
+                "implicit": CsrApplyOff(self.int_imp, self.dec_off, n_k=n_k),
+                "int_exp": CsrApplyOff(self.int_exp, empty, n_k=n_k),
+                "band_off": CsrApplyOff(self.band_off, empty, n_k=n_k),
             }
 
         self.mix = None if mix is None else asarray(mix)
@@ -247,44 +247,9 @@ class ImexOperator:
         Returns ``(rows, cols, values)``: the union of the parts' entries over all mode blocks, sorted by
         ``(row, col)``, and their values ``(len(names), nnz, n_k)``.
         """
-        N, n_k = self.N, self.n_k
-
-        def block(m, k):
-            """Mode block ``k`` of the CSR ``m`` (no entry leaves its block), canonical."""
-            lo, hi = m.indptr[k * N], m.indptr[(k + 1) * N]
-            b = sp.csr_matrix(
-                (
-                    m.data[lo:hi],
-                    m.indices[lo:hi] - k * N,
-                    m.indptr[k * N : (k + 1) * N + 1] - lo,
-                ),
-                shape=(N, N),
-            )
-            b.sum_duplicates()
-            b.eliminate_zeros()
-            return b
-
-        blocks = [[block(getattr(self, name), k) for k in range(n_k)] for name in names]
-        union = sp.csr_matrix((N, N))
-        for b in (b for part in blocks for b in part):
-            union = union + abs(b).sign()
-        union.sum_duplicates()
-        # positions + 1 of the union entries; the elementwise product with a block keeps the block's entries in order
-        where = sp.csr_matrix(
-            (
-                np.arange(1, union.nnz + 1, dtype=np.float64),
-                union.indices,
-                union.indptr,
-            ),
-            shape=(N, N),
-        )
-        values = np.zeros((len(names), union.nnz, n_k))
-        for i, part in enumerate(blocks):
-            for k, b in enumerate(part):
-                pos = where.multiply(abs(b).sign()).tocsr()
-                pos.sum_duplicates()
-                values[i, pos.data.astype(np.int64) - 1, k] = b.data
-        return _rows(union), union.indices, values
+        indptr, cols, values = mode_pattern([getattr(self, n) for n in names], self.n_k)
+        rows = np.repeat(np.arange(self.N), np.diff(indptr))
+        return rows, cols, np.ascontiguousarray(values.transpose(0, 2, 1))
 
 
 class TangentSources:

@@ -2299,25 +2299,35 @@ def test_solve_fullsky_returns_the_pixel_index_on_request(mceq_sib21):
 @pytest.mark.parametrize("K", [1, 3, 8, 15, 70])
 @pytest.mark.parametrize("threads", [1, 4])
 @pytest.mark.parametrize("per_lane", [False, True])
-def test_csr_apply_off_matches_scipy(monkeypatch, dtype, K, threads, per_lane):
+@pytest.mark.parametrize("n_k", [1, 3])
+def test_csr_apply_off_matches_scipy(monkeypatch, dtype, K, threads, per_lane, n_k):
     """``int_off x + ri dec_off x`` against scipy: column chunks of 8, 4, 2, 1,
     serial and threaded row blocks, a scalar ``ri`` or one per lane, then
-    accumulated onto the first result."""
+    accumulated onto the first result; with ``n_k`` mode blocks of different
+    patterns on one shared pattern."""
     import scipy.sparse as sp
 
     from MCEq.solvers.backends.host import CsrApplyOff
 
     monkeypatch.setattr(config, "threads", threads)
     rng = np.random.default_rng(7)
-    dim = 300
-    A = sp.random(dim, dim, density=0.05, random_state=1, format="csr")
-    B = sp.random(dim, dim, density=0.02, random_state=2, format="lil")
-    B[5] = 0.0  # an empty row
-    B = B.tocsr()
+    N = 300
+
+    def blocks(density, seed):
+        return [
+            sp.random(N, N, density=density, random_state=seed + k, format="lil")
+            for k in range(n_k)
+        ]
+
+    A = sp.block_diag(blocks(0.05, 1), format="csr")
+    Bs = blocks(0.02, 20)
+    Bs[0][5] = 0.0  # an empty row
+    B = sp.block_diag(Bs, format="csr")
+    dim = n_k * N
     x = rng.uniform(-1, 1, (dim, K)).astype(dtype)
     ri = rng.uniform(0.5, 2, K) if per_lane else 0.7
     out = np.full((dim, K), np.nan, dtype=dtype)
-    f = CsrApplyOff(A, B, dtype=dtype)
+    f = CsrApplyOff(A, B, dtype=dtype, n_k=n_k)
     f.bind(dim, K, 1)
     f(x, out, np.asarray(ri, dtype=dtype) if per_lane else ri)
     x64 = x.astype(np.float64)

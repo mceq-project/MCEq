@@ -3,13 +3,19 @@
  *     out[i, k] = acc out[i, k] + sum_j A[i, j] x[j, k]
  *                               + ri[k] sum_j B[i, j] x[j, k]
  *
- * with acc 0 or 1 and A, B in CSR (int64 row pointers, int32 column
- * indices). Both matrices are read in one pass over the rows, so the decay
- * part needs no buffer.
+ * with acc 0 or 1. A and B are block diagonal over n_k angular modes of N
+ * states (dim = n_k N; n_k = 1 on 1D runs) with one CSR pattern per matrix
+ * for all blocks (int64 row pointers, int32 column indices over the N
+ * states) and the values of mode l at ax + l a_stride: the indices are read
+ * once for all modes. Both matrices are read in one pass over the rows, so
+ * the decay part needs no buffer.
  * The columns are processed in chunks of 8, 4, 2 and 1 with the accumulators
  * in registers, U nonzeros at a time into separate partial sums so that each
- * row has about four independent FMA chains. The row blocks `blk` run on
- * `nthr` workers (blocks.h).
+ * row has about four independent FMA chains. The work items are (group of
+ * modes, block `blk` of states) on `nthr` workers (blocks.h): a group spans
+ * as many modes as keep their slices of x within GROUP_BYTES (L2), so the
+ * gathers stay in cache while the indices of a block serve every mode of
+ * the group.
  *
  * This code is part of MCEq https://github.com/mceq-project/MCEq licensed
  * under the BSD 3-clause.
@@ -19,6 +25,9 @@
 #include <stdint.h>
 
 #include "blocks.h"
+
+/* Bytes of x that one group of modes may span. */
+#define GROUP_BYTES (256 * 1024)
 
 #define CHUNK(SUF, T, W, U)                                                       \
     static void chunk##W##_##SUF(int r0, int r1, int K, int c0,                    \
@@ -148,7 +157,8 @@
     typedef struct                                                                 \
     {                                                                              \
         const int *blk;                                                            \
-        int K, ri_step, acc;                                                       \
+        int nblk, K, ri_step, acc, n_k, N, G;                                      \
+        int64_t a_stride, b_stride;                                                \
         const int64_t *ap, *bp;                                                    \
         const int32_t *ai, *bi;                                                    \
         const T *ax, *bx, *ri, *x;                                                 \
@@ -158,17 +168,31 @@
     static void block_##SUF(int b, void *ctx)                                      \
     {                                                                              \
         const args_##SUF *a = (const args_##SUF *)ctx;                             \
-        rows_##SUF(a->blk[b], a->blk[b + 1], a->K, a->ap, a->ai, a->ax, a->bp,     \
-                   a->bi, a->bx, a->ri, a->ri_step, a->acc, a->x, a->out);         \
+        const int l0 = (b / a->nblk) * a->G;                                       \
+        const int l1 = l0 + a->G < a->n_k ? l0 + a->G : a->n_k;                    \
+        b %= a->nblk;                                                              \
+        for (int l = l0; l < l1; ++l)                                              \
+        {                                                                          \
+            const size_t m = (size_t)l * a->N * a->K;                              \
+            rows_##SUF(a->blk[b], a->blk[b + 1], a->K, a->ap, a->ai,               \
+                       a->ax + l * a->a_stride, a->bp, a->bi,                      \
+                       a->bx + l * a->b_stride, a->ri, a->ri_step, a->acc,         \
+                       a->x + m, a->out + m);                                      \
+        }                                                                          \
     }                                                                              \
                                                                                    \
     MCEQ_EXPORT int csr_apply_off_##SUF(                                           \
-        int nblk, const int *blk, int K, const int64_t *ap, const int32_t *ai,     \
-        const T *ax, const int64_t *bp, const int32_t *bi, const T *bx,            \
-        const T *ri, int ri_step, int acc, const T *x, T *out, int nthr)           \
+        int nblk, const int *blk, int K, int n_k, int N, const int64_t *ap,        \
+        const int32_t *ai, const T *ax, int64_t a_stride, const int64_t *bp,       \
+        const int32_t *bi, const T *bx, int64_t b_stride, const T *ri,             \
+        int ri_step, int acc, const T *x, T *out, int nthr)                        \
     {                                                                              \
-        args_##SUF a = {blk, K, ri_step, acc, ap, bp, ai, bi, ax, bx, ri, x, out}; \
-        for_blocks(nblk, nthr, block_##SUF, &a);                                   \
+        const size_t slice = (size_t)N * K * sizeof(T);                            \
+        int G = slice < GROUP_BYTES ? (int)(GROUP_BYTES / slice) : 1;              \
+        G = G < n_k ? G : n_k;                                                     \
+        args_##SUF a = {blk, nblk, K,  ri_step, acc, n_k, N,  G,  a_stride,        \
+                        b_stride, ap, bp, ai, bi, ax, bx, ri, x, out};             \
+        for_blocks(nblk * ((n_k + G - 1) / G), nthr, block_##SUF, &a);             \
         return 0;                                                                  \
     }
 

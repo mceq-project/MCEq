@@ -151,6 +151,16 @@ class CompiledOperator:
         return self.coupling is not None
 
     @property
+    def n_modes(self):
+        """Angular mode blocks of the state, 1 on 1D runs; the off-diagonals
+        are block diagonal over them."""
+        if self.layout.n_k > 1:
+            return self.layout.n_k
+        if self.mode_mix is not None:
+            return self.dim // self.mode_mix.N
+        return 1
+
+    @property
     def split(self):
         return self.d_int, self.d_dec, self.int_off, self.dec_off
 
