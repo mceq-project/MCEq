@@ -31,9 +31,13 @@ install(TARGETS _libcorsikaatm DESTINATION ${INSTALL_DIR}/geometry/corsikaatm)
 # library deps, builds on every platform. The host backend runs them on every
 # route and precision.
 python_add_library(
-  _libetd2_kernels MODULE src/MCEq/solvers/_kernels/etd2/etd2_kernels.c
+  _libetd2_kernels
+  MODULE
+  src/MCEq/solvers/_kernels/etd2/etd2_kernels.c
   src/MCEq/solvers/_kernels/etd2/csr_apply_off.c
-  src/MCEq/solvers/_kernels/etd2/diag_factors.c WITH_SOABI)
+  src/MCEq/solvers/_kernels/etd2/diag_factors.c
+  src/MCEq/solvers/_kernels/etd2/imex_sweep.c
+  WITH_SOABI)
 # Worker threads of the CSR product and the diagonal factors: GCD on macOS
 # (blocks.h), OpenMP elsewhere when the compiler has it, else serial. MSVC stays
 # serial: its OpenMP runtime is not redistributed with the wheel.

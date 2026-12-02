@@ -1,6 +1,7 @@
 """ctypes bindings of the compiled ETD2 stages, fp64 and fp32: predictor and
-corrector (``etd2_kernels.c``), diagonal factors (``diag_factors.c``) and the
-off-diagonal CSR product (``csr_apply_off.c``).
+corrector (``etd2_kernels.c``), diagonal factors (``diag_factors.c``), the
+off-diagonal CSR product (``csr_apply_off.c``) and the IMEX level sweep
+(``imex_sweep.c``, fp64).
 
 The formulas are those of :mod:`MCEq.solvers.numerics`, over the row-major
 ``(dim, K)`` state. The stage kernels take ``(dim, K, per_lane, *pointers)``: ``per_lane`` says
@@ -63,6 +64,14 @@ etd2_diag_factors.restype = c_int
 etd2_diag_factors.argtypes = [c_int, c_int, c_int, c_double, c_double]
 etd2_diag_factors.argtypes += [POINTER(c_double)] * 7 + [c_int]
 
+# the IMEX level sweep, fp64
+_i, _d, _l = POINTER(c_int), POINTER(c_double), POINTER(c_longlong)
+imex_sweep_f64 = _lib.imex_sweep_f64
+imex_sweep_f64.restype = c_int
+imex_sweep_f64.argtypes = [c_int, _i, c_int, c_int, c_int, c_int]
+imex_sweep_f64.argtypes += [_l, _i, _d, _d, _l, _i, _d, _d, _d, _d, _i, _d, _d]
+imex_sweep_f64.argtypes += [c_double, c_double, _d, _d, _d, c_int]
+
 __all__ = [
     "csr_apply_off_f32",
     "csr_apply_off_f64",
@@ -71,4 +80,5 @@ __all__ = [
     "etd2_diag_factors",
     "etd2_predictor_f32",
     "etd2_predictor_f64",
+    "imex_sweep_f64",
 ]
