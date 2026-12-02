@@ -1,4 +1,4 @@
-"""Backends of the ETD2RK step loop: the compiled CPU kernels and CUDA.
+"""Backends of the ETD2RK step loop: the compiled CPU kernels, MKL and CUDA.
 
 No module here loads a shared library, imports cupy or probes hardware at
 import time.
@@ -9,8 +9,9 @@ import numpy as np
 from MCEq.config import detect
 from MCEq.solvers.backends.cuda import CudaBackend
 from MCEq.solvers.backends.host import cpu_backend
+from MCEq.solvers.backends.mkl import mkl_backend
 
-__all__ = ["CudaBackend", "cpu_backend", "make_backend"]
+__all__ = ["CudaBackend", "cpu_backend", "make_backend", "mkl_backend"]
 
 
 def make_backend(op, kernel, dtype=np.float64, device_id=0, operator_dtype=None):
@@ -20,6 +21,8 @@ def make_backend(op, kernel, dtype=np.float64, device_id=0, operator_dtype=None)
     name = detect.ALIASES.get(kernel.lower(), kernel.lower())
     if name == "cpu_etd2":
         return cpu_backend(op, dtype)
+    if name == "mkl_etd2":
+        return mkl_backend(op, dtype)
     if name == "cuda_etd2":
         return CudaBackend(op, device_id, dtype, operator_dtype)
     raise ValueError(

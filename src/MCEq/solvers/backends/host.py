@@ -2,10 +2,11 @@
 
 :class:`HostBackend` executes every stage of
 :func:`MCEq.solvers.etd2.etd2_driver` on host arrays. The off-diagonal SpMM
-(:class:`CsrApplyOff`), the loss band of Legendre operators, the diagonal
-factors, the predictor and the corrector run in the compiled kernels of
-:mod:`MCEq.solvers._kernels.etd2` on ``config.threads`` workers; the Legendre
-mode mixing is a dense BLAS GEMM.
+is the CSR kernel of :mod:`MCEq.solvers._kernels.etd2` (:class:`CsrApplyOff`)
+or Intel MKL (:mod:`MCEq.solvers.backends.mkl`, on :class:`CtypesApplyOff`).
+The loss band of Legendre operators, the diagonal factors, the predictor and
+the corrector run in the compiled kernels on ``config.threads`` workers; the
+Legendre mode mixing is a dense BLAS GEMM.
 
 Precision rule of every backend: the diagonals and the phi factors are
 evaluated in fp64 and cast once to the state dtype; the state, the scratch
@@ -24,10 +25,13 @@ from MCEq.operators.compiled import coupled_corner
 from MCEq.solvers import numerics
 from MCEq.solvers.numerics import diagonal_factors, left_matmul, step_buffers
 
-__all__ = ["CsrApplyOff", "HostBackend", "cpu_backend", "state_dtype"]
+__all__ = ["CsrApplyOff", "CtypesApplyOff", "HostBackend", "cpu_backend", "state_dtype"]
 
 #: ctypes pointer type per state dtype.
 _C_POINTER = {np.float64: POINTER(c_double), np.float32: POINTER(c_float)}
+
+#: ctypes scalar per state dtype, for the sparse-library pointer arguments.
+_C_SCALAR = {np.dtype(np.float64): c_double, np.dtype(np.float32): c_float}
 
 
 def state_dtype(dtype):
@@ -128,6 +132,63 @@ class CsrApplyOff:
 
     def close(self):
         self._ptrs = {}
+
+
+class CtypesApplyOff:
+    """``out = int_off x + ri dec_off x`` through the sparse handles of a
+    ctypes library, on the C-contiguous ``(dim, K)`` buffers of the driver.
+
+    A scalar ``ri`` rides the alpha of the decay product; a ``(K,)`` lane row
+    scales a separate accumulator. ``owns`` closes the handles with the
+    binding. Subclasses issue one product in :meth:`_spmm`.
+    """
+
+    def __init__(self, int_handle, dec_handle, owns=False, dtype=np.float64):
+        self.int_off, self.dec_off = (
+            m if m is not None and m.nnz else None for m in (int_handle, dec_handle)
+        )
+        self.handles = [m for m in (self.int_off, self.dec_off) if m is not None]
+        self.owns = owns
+        self.dtype = np.dtype(dtype)
+
+    def bind(self, dim, K, nsteps):
+        self.K = K
+        # Dropped first (the memo pins its arrays), so two generations of
+        # staging never coexist.
+        self._dec_buf = None
+        self._ptrs = {}
+        self._ptr_type = POINTER(_C_SCALAR[self.dtype])
+        self._dec_buf = np.empty((dim, K), dtype=self.dtype)
+
+    def _ptr(self, arr):
+        p = self._ptrs.get(id(arr))
+        if p is None:
+            p = self._ptrs[id(arr)] = arr.ctypes.data_as(self._ptr_type)
+        return p
+
+    def _spmm(self, m, alpha, x, out, overwrite):
+        """``out = alpha m x`` with ``overwrite``, else ``out += alpha m x``."""
+        raise NotImplementedError
+
+    def __call__(self, x, out, ri):
+        if self.int_off is None:
+            out.fill(0.0)
+        else:
+            self._spmm(self.int_off, 1.0, x, out, overwrite=True)
+        if self.dec_off is not None:
+            if np.ndim(ri) == 0:
+                self._spmm(self.dec_off, float(ri), x, out, overwrite=False)
+            else:
+                self._spmm(self.dec_off, 1.0, x, self._dec_buf, overwrite=True)
+                np.multiply(self._dec_buf, ri, out=self._dec_buf)
+                np.add(out, self._dec_buf, out=out)
+
+    def close(self):
+        self._dec_buf = None
+        self._ptrs = {}
+        if self.owns:
+            for m in self.handles:
+                m.close()
 
 
 class HostBackend:

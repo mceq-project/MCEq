@@ -1,14 +1,18 @@
-"""Compiled-kernel and CUDA detection and kernel resolution, probed on first use and cached."""
+"""Compiled-kernel, MKL and CUDA detection and kernel resolution, probed on first use and cached."""
 
 from __future__ import annotations
 
 import functools
 import importlib.util
+import os
 import pathlib
+import platform
+import sys
 
 #: Solver kernels and the capability each needs.
 KERNELS = {
     "cpu_etd2": "has_cpu_kernels",
+    "mkl_etd2": "has_mkl",
     "cuda_etd2": "has_cuda",
 }
 
@@ -18,20 +22,47 @@ ALIASES = {
     "cuda": "cuda_etd2",
     "numpy": "cpu_etd2",
     "numpy_etd2": "cpu_etd2",
-    "mkl": "cpu_etd2",
-    "mkl_etd2": "cpu_etd2",
+    "mkl": "mkl_etd2",
     "accelerate": "cpu_etd2",
     "accelerate_etd2": "cpu_etd2",
 }
 
-#: The kernel of "auto". CUDA is never chosen automatically: creating a GPU
+#: Order "auto" tries. CUDA is never chosen automatically: creating a GPU
 #: context is slow and a matching cupy build may be missing.
-AUTO = "cpu_etd2"
+AUTO_ORDER = ("cpu_etd2", "mkl_etd2")
+
+#: The order on Windows, where ``cpu_etd2`` is built without OpenMP (MSVC)
+#: and runs on one thread.
+AUTO_ORDER_WINDOWS = ("mkl_etd2", "cpu_etd2")
 
 _UNAVAILABLE = {
     "has_cuda": "CUDA unavailable. Make sure cupy is installed and a device is visible.",
+    "has_mkl": "MKL unavailable. Make sure Intel MKL is installed.",
     "has_cpu_kernels": "The compiled ETD2 kernels are missing; reinstall MCEq.",
 }
+
+
+@functools.cache
+def mkl_library_path():
+    """Path `libmkl_rt` would be loaded from, whether or not it exists."""
+    prefix = pathlib.Path(sys.prefix)
+    tag = platform.platform()
+    if "Linux" in tag:
+        found = sorted((prefix / "lib").glob("libmkl_rt*"))
+        return found[0] if found else prefix / "lib" / "libmkl_rt.so"
+    if "macOS" in tag:
+        return prefix / "lib" / "libmkl_rt.dylib"
+    for directory in (prefix / "Library" / "bin", prefix / "lib"):
+        if directory.exists():
+            found = sorted(directory.glob("mkl_rt*.dll"))
+            if found:
+                return found[0]
+    return pathlib.Path(os.fspath(prefix / "Library" / "bin" / "mkl_rt.dll"))
+
+
+@functools.cache
+def has_mkl():
+    return mkl_library_path().is_file()
 
 
 @functools.cache
@@ -64,7 +95,11 @@ def resolve_kernel(requested):
     """
     name = ALIASES.get(str(requested).lower(), str(requested).lower())
     if name == "auto":
-        name = AUTO
+        order = AUTO_ORDER_WINDOWS if sys.platform == "win32" else AUTO_ORDER
+        for candidate in order:
+            if globals()[KERNELS[candidate]]():
+                return candidate
+        raise Exception(_UNAVAILABLE["has_cpu_kernels"])
     if name not in KERNELS:
         raise Exception(
             f"Unsupported integrator setting '{requested}'. "

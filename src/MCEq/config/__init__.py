@@ -129,13 +129,17 @@ e_max = 1e11
 enable_em = False
 
 #: ETD2RK kernel implementation. Choices:
-#:   "auto"      — the compiled CPU kernels (CUDA only on request).
+#:   "auto"      — the compiled CPU kernels, else MKL; on Windows MKL first,
+#:                 else the CPU kernels (CUDA only on request).
 #:   "cpu_etd2"  — MCEq's compiled multithreaded CSR kernels (every platform;
-#:                 OpenMP threads on Linux, GCD on macOS).
+#:                 OpenMP threads on Linux, GCD on macOS, one thread on
+#:                 Windows).
+#:   "mkl_etd2"  — Intel MKL sparse BLAS (needs ``libmkl_rt`` in the
+#:                 environment, e.g. ``pip install mkl``).
 #:   "cuda_etd2" — NVIDIA cuSPARSE-backed ETD2RK (requires cupy and a
 #:                 CUDA-capable GPU; recommended for large state vectors and
 #:                 many solve() calls).
-#: The v1 names "numpy", "mkl" and "accelerate" select "cpu_etd2".
+#: The v1 names "numpy" and "accelerate" select "cpu_etd2".
 _kernel_config_request = "auto"
 
 #: Select CUDA device ID if you have multiple GPUs
@@ -410,12 +414,17 @@ standard_particles += [-pid for pid in standard_particles]
 #: append 221, 223, 333, if eta, omega and phi needed directly
 standard_particles += [22, 111, 130, 310]  #: , 221, 223, 333]
 
+#: Loaded ``libmkl_rt`` handle, or None until :func:`load_mkl` loads it.
+mkl = None
+
 # Platform probes resolve on first read through __getattr__ (see detect.py)
 # and are then cached as module attributes.
 
 _LAZY = {
+    "has_mkl": lambda: detect.has_mkl(),
     "has_cuda": lambda: detect.has_cuda(),
     "has_cpu_kernels": lambda: detect.has_cpu_kernels(),
+    "mkl_path": lambda: detect.mkl_library_path(),
     "kernel_config": lambda: detect.resolve_kernel(_kernel_config_request),
     "pf": lambda: platform.platform(),
     "prefix": lambda: pathlib.Path(sys.prefix),
@@ -433,6 +442,17 @@ def __getattr__(name):
 
 def __dir__():
     return sorted(set(globals()) | set(_LAZY))
+
+
+def load_mkl():
+    """Load ``libmkl_rt`` once if it is installed; return the handle or None."""
+    global mkl
+    if mkl is None and detect.has_mkl():
+        from ctypes import cdll
+
+        # The Windows loader on Python 3.10/3.11 does not accept a Path.
+        mkl = cdll.LoadLibrary(os.fspath(detect.mkl_library_path()))
+    return mkl
 
 
 #: Environment variables every BLAS MCEq can reach reads when it loads.
@@ -456,14 +476,17 @@ _blas_limiter = None
 
 
 def set_threads(nthreads):
-    """Set the thread count of the CPU kernels and, with threadpoolctl, of every
-    loaded BLAS pool.
+    """Set the thread count of the CPU kernels, of MKL and, with threadpoolctl,
+    of every other loaded BLAS pool.
 
     Also sets the thread environment variables for BLAS libraries loaded later.
     """
     global threads, _blas_limiter
+    from ctypes import byref, c_int
 
     threads = nthreads
+    if load_mkl() is not None:
+        mkl.mkl_set_num_threads(byref(c_int(nthreads)))
     _publish_thread_env(nthreads)
 
     try:
@@ -471,7 +494,7 @@ def set_threads(nthreads):
     except ImportError:
         if debug_level >= 2:
             print(
-                "threadpoolctl is not installed; the BLAS pools are not limited, "
+                "threadpoolctl is not installed; only MKL's pool is limited, "
                 "and the dense secant GEMMs may contend on a many-core host."
             )
     else:
@@ -488,8 +511,8 @@ def set_threads(nthreads):
 #: Alias of :func:`set_threads`.
 set_mkl_threads = set_threads
 
-# Only the environment is published at import: the threadpoolctl pass happens
-# on the first explicit set_threads, or never.
+# Only the environment is published at import: the dlopen and the threadpoolctl
+# pass happen on the first explicit set_threads, or never.
 _publish_thread_env(threads)
 
 
