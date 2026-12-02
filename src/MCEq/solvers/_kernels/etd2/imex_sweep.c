@@ -1,6 +1,6 @@
-/* The IMEX level sweep (MCEq.solvers.imex.LevelSweep), threaded over the
- * states of a level. States are in level order, arrays (N, nk, K) row-major,
- * entry values (nnz, nk). For a state r and mode l:
+/* The IMEX level sweep (MCEq.solvers.imex.LevelSweep). States are in level
+ * order, arrays (N, nk, K) row-major, entry values (nnz, nk). For a state r
+ * and mode l:
  *
  *     p = sum_e (va_e + ri vd_e) Xs[col_e]      (mixed group)
  *     q = sum_e vb_e Xs[col_e]                  (band)
@@ -9,6 +9,11 @@
  * and for a state of the sec(theta) corner (slot >= 0), u = T_P z,
  * y = Kinv u, X = z + c w y, Xs = X + y on the leading nP modes; else
  * X = Xs = z.
+ *
+ * Per level two passes on the workers: the sums p, q over (state, chunk of
+ * modes; the modes are split only as far as small levels need it to keep
+ * 4 items per worker), then z and the corner per state. Every value has one writer
+ * and a fixed summation order, so the result does not depend on the threads.
  *
  * This code is part of MCEq https://github.com/mceq-project/MCEq licensed
  * under the BSD 3-clause.
@@ -20,115 +25,112 @@
 
 #include "blocks.h"
 
-/* Columns per tile: the per-state scratch is (nk, KT). */
-#define KT 16
+/* Fewest modes per work item of the gather pass. */
+#define MIN_MODES 8
 
 typedef struct
 {
-    int a, e, rows, nk, K, nD, nP;
+    int a, n, nch, mch, rows, nk, K, nD, nP;
     const int64_t *m_ptr, *b_ptr;
     const int *m_col, *b_col, *slot;
     const double *va, *vd, *vb, *mix, *tp, *kinv, *den, *w, *rhs;
     double c, ri;
-    double *X, *Xs, *scratch;
+    double *X, *Xs, *P, *Q, *scratch;
 } sweep_args;
 
-/* Scratch doubles of one block: p, q, z (nk, KT) and u, y (nP, KT). */
-#define SCRATCH(nk, nP) ((size_t)KT * (3 * (nk) + 2 * (nP)))
-
-static void sweep_rows(const sweep_args *s, int r0, int r1, double *buf)
-{
-    const int nk = s->nk, K = s->K, nD = s->nD, nP = s->nP;
-    double *p = buf, *q = p + nk * KT, *z = q + nk * KT, *u = z + nk * KT;
-    double *y = u + nP * KT;
-    for (int r = r0; r < r1; ++r)
-        for (int k0 = 0; k0 < K; k0 += KT)
-        {
-            const int kt = K - k0 < KT ? K - k0 : KT;
-            for (int i = 0; i < nk * KT; ++i)
-                p[i] = q[i] = 0.0;
-            for (int64_t e = s->m_ptr[r]; e < s->m_ptr[r + 1]; ++e)
-            {
-                const double *x = s->Xs + (size_t)s->m_col[e] * nk * K + k0;
-                for (int l = 0; l < nk; ++l)
-                {
-                    const double v = s->va[e * nk + l] + s->ri * s->vd[e * nk + l];
-                    for (int k = 0; k < kt; ++k)
-                        p[l * KT + k] += v * x[(size_t)l * K + k];
-                }
-            }
-            for (int64_t e = s->b_ptr[r]; e < s->b_ptr[r + 1]; ++e)
-            {
-                const double *x = s->Xs + (size_t)s->b_col[e] * nk * K + k0;
-                for (int l = 0; l < nk; ++l)
-                {
-                    const double v = s->vb[e * nk + l];
-                    for (int k = 0; k < kt; ++k)
-                        q[l * KT + k] += v * x[(size_t)l * K + k];
-                }
-            }
-            for (int l = 0; l < nk; ++l)
-            {
-                const size_t d = (size_t)r * nk + l;
-                for (int k = 0; k < kt; ++k)
-                {
-                    double pm = p[l * KT + k];
-                    if (l < nD)
-                    {
-                        pm = 0.0;
-                        for (int j = 0; j < nD; ++j)
-                            pm += s->mix[l * nD + j] * p[j * KT + k];
-                    }
-                    z[l * KT + k] = (s->rhs[d * K + k0 + k] +
-                                     s->c * (pm + q[l * KT + k])) /
-                                    s->den[d];
-                }
-            }
-            const int sl = s->slot[r];
-            if (sl >= 0)
-            {
-                const double *ki = s->kinv + (size_t)sl * nP * nP;
-                for (int i = 0; i < nP; ++i)
-                    for (int k = 0; k < kt; ++k)
-                    {
-                        double v = 0.0;
-                        for (int l = 0; l < nk; ++l)
-                            v += s->tp[i * nk + l] * z[l * KT + k];
-                        u[i * KT + k] = v;
-                    }
-                for (int i = 0; i < nP; ++i)
-                    for (int k = 0; k < kt; ++k)
-                    {
-                        double v = 0.0;
-                        for (int j = 0; j < nP; ++j)
-                            v += ki[i * nP + j] * u[j * KT + k];
-                        y[i * KT + k] = v;
-                    }
-            }
-            for (int l = 0; l < nk; ++l)
-            {
-                const size_t d = (size_t)r * nk + l;
-                for (int k = 0; k < kt; ++k)
-                {
-                    double x = z[l * KT + k], xs = x;
-                    if (sl >= 0 && l < nP)
-                    {
-                        x += s->c * s->w[d] * y[l * KT + k];
-                        xs = x + y[l * KT + k];
-                    }
-                    s->X[d * K + k0 + k] = x;
-                    s->Xs[d * K + k0 + k] = xs;
-                }
-            }
-        }
-}
-
-static void sweep_block(int b, void *ctx)
+/* p and q of the modes of one chunk of one state. */
+static void gather_item(int b, void *ctx)
 {
     const sweep_args *s = (const sweep_args *)ctx;
-    const int r0 = s->a + b * s->rows;
-    const int r1 = r0 + s->rows < s->e ? r0 + s->rows : s->e;
-    sweep_rows(s, r0, r1, s->scratch + (size_t)b * SCRATCH(s->nk, s->nP));
+    const int nk = s->nk, K = s->K, i = b / s->nch, r = s->a + i;
+    const int l0 = (b % s->nch) * s->mch, l1 = l0 + s->mch < nk ? l0 + s->mch : nk;
+    double *p = s->P + (size_t)i * nk * K, *q = s->Q + (size_t)i * nk * K;
+    for (size_t j = (size_t)l0 * K; j < (size_t)l1 * K; ++j)
+        p[j] = q[j] = 0.0;
+    const double ri = s->ri;
+    for (int64_t e = s->m_ptr[r]; e < s->m_ptr[r + 1]; ++e)
+    {
+        const double *x = s->Xs + (size_t)s->m_col[e] * nk * K;
+        const double *va = s->va + e * nk, *vd = s->vd + e * nk;
+        if (K == 1) /* contiguous over the modes */
+            for (int l = l0; l < l1; ++l)
+                p[l] += (va[l] + ri * vd[l]) * x[l];
+        else
+            for (int l = l0; l < l1; ++l)
+            {
+                const double v = va[l] + ri * vd[l];
+                for (int k = 0; k < K; ++k)
+                    p[l * K + k] += v * x[l * K + k];
+            }
+    }
+    for (int64_t e = s->b_ptr[r]; e < s->b_ptr[r + 1]; ++e)
+    {
+        const double *x = s->Xs + (size_t)s->b_col[e] * nk * K;
+        const double *vb = s->vb + e * nk;
+        if (K == 1)
+            for (int l = l0; l < l1; ++l)
+                q[l] += vb[l] * x[l];
+        else
+            for (int l = l0; l < l1; ++l)
+                for (int k = 0; k < K; ++k)
+                    q[l * K + k] += vb[l] * x[l * K + k];
+    }
+}
+
+/* z, the corner block and X, Xs of the states of one block. */
+static void finish_block(int b, void *ctx)
+{
+    const sweep_args *s = (const sweep_args *)ctx;
+    const int nk = s->nk, K = s->K, nD = s->nD, nP = s->nP;
+    double *u = s->scratch + (size_t)b * 2 * nP * K, *y = u + (size_t)nP * K;
+    for (int i = b * s->rows; i < (b + 1) * s->rows && i < s->n; ++i)
+    {
+        const int r = s->a + i;
+        const size_t o = (size_t)r * nk * K;
+        const double *p = s->P + (size_t)i * nk * K, *q = s->Q + (size_t)i * nk * K;
+        double *x = s->X + o, *xs = s->Xs + o;
+        for (int l = 0; l < nk; ++l)
+            for (int k = 0; k < K; ++k)
+            {
+                double pm = p[l * K + k];
+                if (l < nD)
+                {
+                    pm = 0.0;
+                    for (int j = 0; j < nD; ++j)
+                        pm += s->mix[l * nD + j] * p[j * K + k];
+                }
+                const int j = l * K + k;
+                x[j] = (s->rhs[o + j] + s->c * (pm + q[j])) / s->den[(size_t)r * nk + l];
+                xs[j] = x[j];
+            }
+        const int sl = s->slot[r];
+        if (sl < 0)
+            continue;
+        const double *ki = s->kinv + (size_t)sl * nP * nP;
+        for (int m = 0; m < nP; ++m)
+            for (int k = 0; k < K; ++k)
+            {
+                double v = 0.0;
+                for (int l = 0; l < nk; ++l)
+                    v += s->tp[m * nk + l] * x[l * K + k];
+                u[m * K + k] = v;
+            }
+        for (int m = 0; m < nP; ++m)
+            for (int k = 0; k < K; ++k)
+            {
+                double v = 0.0;
+                for (int j = 0; j < nP; ++j)
+                    v += ki[m * nP + j] * u[j * K + k];
+                y[m * K + k] = v;
+            }
+        for (int l = 0; l < nP; ++l)
+            for (int k = 0; k < K; ++k)
+            {
+                const int j = l * K + k;
+                x[j] += s->c * s->w[(size_t)r * nk + l] * y[j];
+                xs[j] = x[j] + y[j];
+            }
+    }
 }
 
 /* One sweep over the n_lev levels [lev[i], lev[i + 1]) on nthr workers.
@@ -144,25 +146,35 @@ MCEQ_EXPORT int imex_sweep_f64(int n_lev, const int *lev, int nk, int K, int nD,
                                const double *rhs, double *X, double *Xs,
                                int nthr)
 {
-    const int max_blk = 4 * (nthr > 1 ? nthr : 1);
-    double *scratch = (double *)malloc(sizeof(double) * max_blk * SCRATCH(nk, nP));
-    if (!scratch)
+    const int nw = nthr > 1 ? nthr : 1, max_blk = 4 * nw;
+    int widest = 1;
+    for (int i = 0; i < n_lev; ++i)
+        if (lev[i + 1] - lev[i] > widest)
+            widest = lev[i + 1] - lev[i];
+    const size_t level = (size_t)widest * nk * K;
+    double *buf = (double *)malloc(
+        sizeof(double) * (2 * level + (size_t)max_blk * 2 * (nP > 0 ? nP : 1) * K));
+    if (!buf)
         return -1;
-    sweep_args s = {0,     0,     0,     nk,    K,   nD,  nP,   m_ptr,
-                    b_ptr, m_col, b_col, slot,  va,  vd,  vb,   mix,
-                    tp,    kinv,  den,   w,     rhs, c,   ri,   X,
-                    Xs,    scratch};
+    sweep_args s = {0,     0,     0,     0,     0,     nk,    K,    nD,  nP,   m_ptr,
+                    b_ptr, m_col, b_col, slot,  va,   vd,  vb,   mix,
+                    tp,    kinv,  den,   w,     rhs,  c,   ri,   X,
+                    Xs,    buf,   buf + level,  buf + 2 * level};
+    const int most = (nk + MIN_MODES - 1) / MIN_MODES;
     for (int i = 0; i < n_lev; ++i)
     {
+        const int n = lev[i + 1] - lev[i];
+        int chunks = nw > 1 ? (max_blk + n - 1) / n : 1;
+        chunks = chunks < most ? chunks : most;
         s.a = lev[i];
-        s.e = lev[i + 1];
-        const int n = s.e - s.a;
-        /* serial below 64 states: the fork costs more than the rows */
-        const int nw = n < 64 ? 1 : nthr;
-        const int nblk = n < 4 * nw ? (n < nw ? n : nw) : 4 * nw;
+        s.n = n;
+        s.mch = (nk + chunks - 1) / chunks;
+        s.nch = (nk + s.mch - 1) / s.mch;
+        for_blocks(n * s.nch, nw, gather_item, &s);
+        const int nblk = n < max_blk ? n : max_blk;
         s.rows = (n + nblk - 1) / nblk;
-        for_blocks((n + s.rows - 1) / s.rows, nw, sweep_block, &s);
+        for_blocks((n + s.rows - 1) / s.rows, nw, finish_block, &s);
     }
-    free(scratch);
+    free(buf);
     return 0;
 }
