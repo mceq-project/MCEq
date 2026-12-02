@@ -114,6 +114,39 @@ def test_no_error_when_old_db_absent(tmp_path, monkeypatch):
         download.ensure_db_available(cfg)  # must not raise
 
 
+class PreFspathCDLL:
+    """``ctypes.CDLL.__init__`` as CPython < 3.12 has it, on Windows.
+
+    The ``os.fspath`` call landed in 3.12; before it, the DLL-search-path
+    branch subscripts the argument directly, so anything but a string raises
+    ``TypeError: argument of type 'WindowsPath' is not iterable``. Standing in
+    for the real loader lets a Linux run reject a ``Path`` the way Windows on
+    3.10/3.11 does.
+    """
+
+    def __init__(self, name, *args, **kwargs):
+        assert isinstance(name, str), (
+            f"cdll.LoadLibrary got a {type(name).__name__}; ctypes calls "
+            "os.fspath on it only from CPython 3.12"
+        )
+        self.loaded = "/" in name or "\\" in name  # TypeError on a PathLike
+
+
+def test_load_mkl_passes_a_string_path(monkeypatch):
+    """``load_mkl`` hands ``LoadLibrary`` a ``str``: the Windows loader on
+    Python 3.10/3.11 cannot take the ``Path`` from ``detect.mkl_library_path``.
+    """
+    import ctypes
+
+    monkeypatch.setattr(cfg, "mkl", None)
+    monkeypatch.setattr(cfg.detect, "has_mkl", lambda: True)
+    monkeypatch.setattr(ctypes.cdll, "_dlltype", PreFspathCDLL)
+
+    cfg.load_mkl()
+
+    assert isinstance(cfg.mkl, PreFspathCDLL)
+
+
 @pytest.mark.parametrize("failure", [None, "truncated", "stream"])
 def test_download_publishes_only_complete_file(tmp_path, monkeypatch, failure):
     """Readers keep the old database throughout a download, including failures."""
@@ -188,3 +221,32 @@ def test_default_thread_count_honours_the_environment(env, expected):
     if expected is None:
         expected = min(16, cfg._available_cpus())
     assert int(out) == expected
+
+
+@pytest.mark.parametrize(
+    ("platform", "mkl", "expected"),
+    [
+        ("linux", True, "cpu_etd2"),
+        ("darwin", False, "cpu_etd2"),
+        ("win32", True, "mkl_etd2"),
+        ("win32", False, "cpu_etd2"),
+    ],
+)
+def test_auto_kernel_order(monkeypatch, platform, mkl, expected):
+    """``"auto"`` prefers the CPU kernels, except on Windows, where they run
+    on one thread and MKL comes first when installed."""
+    from MCEq.config import detect
+
+    monkeypatch.setattr(detect.sys, "platform", platform)
+    monkeypatch.setattr(detect, "has_mkl", lambda: mkl)
+    monkeypatch.setattr(detect, "has_cpu_kernels", lambda: True)
+    assert detect.resolve_kernel("auto") == expected
+
+
+@pytest.mark.parametrize(
+    "name", ["numpy", "numpy_etd2", "accelerate", "accelerate_etd2"]
+)
+def test_v1_kernel_names_select_cpu(name):
+    from MCEq.config import detect
+
+    assert detect.resolve_kernel(name) == "cpu_etd2"

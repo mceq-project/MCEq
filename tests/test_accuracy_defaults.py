@@ -104,7 +104,7 @@ def test_precision_warning_is_informative(
         ("cuda_etd2", 64, None, np.float64),
         ("cuda_etd2", 32, np.float64, np.float64),
         ("cpu_etd2", 32, None, np.float64),
-        ("cpu_etd2", 32, np.float32, np.float32),
+        ("mkl_etd2", 32, np.float32, np.float32),
     ],
 )
 def test_state_precision_follows_cuda_fp_precision(

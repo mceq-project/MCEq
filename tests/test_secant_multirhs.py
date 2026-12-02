@@ -250,6 +250,54 @@ def test_secant_carousel_matches_independent_paths(
         assert np.count_nonzero(carousel[:, rhs]) > 0
 
 
+@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
+def test_mkl_secant_multirhs_and_carousel_match_cpu(secant_48mode_problem):
+    p = secant_48mode_problem
+    ops = _secant_ops(p["n_k"])
+    nsteps = len(p["dX"])
+    cpu_shared, _ = solve_etd2(
+        nsteps,
+        p["dX"],
+        p["rho_inv"],
+        p["int_m"],
+        p["dec_m"],
+        p["phi0"],
+        [],
+        backend="cpu",
+        sec_ops=ops,
+    )
+    mkl_shared, _ = solve_etd2(
+        nsteps,
+        p["dX"],
+        p["rho_inv"],
+        p["int_m"],
+        p["dec_m"],
+        p["phi0"],
+        [],
+        backend="mkl",
+        sec_ops=ops,
+    )
+    np.testing.assert_allclose(mkl_shared, cpu_shared, rtol=RTOL, atol=ATOL)
+
+    dX_c, rho_c, phi_initial, schedule = _carousel_inputs(p, K_pipe=2)
+    mkl_carousel = solve_etd2(
+        schedule.T,
+        dX_c,
+        rho_c,
+        p["int_m"],
+        p["dec_m"],
+        phi_initial,
+        [],
+        backend="mkl",
+        sec_ops=ops,
+        schedule=schedule,
+        phi0_per_pixel=p["phi0"],
+    )
+    reference = _single_axis_columns(p, p["paths"], ops)
+    np.testing.assert_allclose(mkl_carousel, reference, rtol=RTOL, atol=ATOL)
+    assert np.count_nonzero(mkl_carousel[:, 2]) == 0
+
+
 def _cuda_available():
     try:
         import cupy as cp
@@ -358,7 +406,7 @@ def test_resolve_secant_tri_state():
     # apply_off binding, and fp32 is a dtype the backends carry. The fp32
     # combination is pinned end to end by
     # ``test_host_secant_fp32_matches_cuda_fp32``.
-    for kernel in ("cpu_etd2", "cuda_etd2"):
+    for kernel in ("cpu_etd2", "mkl_etd2", "cuda_etd2"):
         assert _resolve_for("auto", kernel) == {"marker": True}
         assert _resolve_for(True, kernel) == {"marker": True}
     # 1D databases and explicit False stay paraxial without building.
@@ -423,7 +471,17 @@ def _per_block_max_rel(ref, new, n_k, N, floor=1e-12):
 
 
 @pytest.mark.skipif(not _cuda_available(), reason="CUDA/CuPy not available")
-def test_host_secant_fp32_matches_cuda_fp32(secant_48mode_problem):
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "cpu",
+        pytest.param(
+            "mkl",
+            marks=pytest.mark.skipif(not config.has_mkl, reason="MKL not available"),
+        ),
+    ],
+)
+def test_host_secant_fp32_matches_cuda_fp32(secant_48mode_problem, backend):
     """fp32 with the coupling runs on the host kernels too (D22), within the
     per-species fp32 budget of the CUDA route.
 
@@ -451,12 +509,12 @@ def test_host_secant_fp32_matches_cuda_fp32(secant_48mode_problem):
         )
         return sol
 
-    host = run("cpu")
+    host = run(backend)
     cuda = run("cuda")
     assert np.all(np.isfinite(host))
 
     per_block = _per_block_max_rel(cuda, host, p["n_k"], p["N"])
     assert per_block.max() <= 1e-4, (
-        f"cpu fp32 vs cuda fp32 per-block max-rel = {per_block.max():.3e} "
+        f"{backend} fp32 vs cuda fp32 per-block max-rel = {per_block.max():.3e} "
         f"(per block {np.array2string(per_block, precision=2)})"
     )

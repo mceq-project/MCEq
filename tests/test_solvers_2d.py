@@ -1,7 +1,8 @@
-"""Solves on the 2D stitched matrix: CPU against CUDA, and the coupled route.
+"""Solves on the 2D stitched matrix: CPU against MKL and CUDA, and the coupled route.
 
 The stitched (n_k * dim_states) operator is just a bigger CSR -- the driver
-is dimension-agnostic, so the backends agree to round-off. CUDA gates on
+is dimension-agnostic, so the backends agree to round-off. MKL gates on
+``config.has_mkl`` (``libmkl_rt`` under the prefix), CUDA on
 ``config.has_cuda`` (an importable cupy *and* a visible device). Every test
 needs the 2D CI database (Legendre, 25 MB) and skips without it.
 """
@@ -89,6 +90,17 @@ def _solve(kernel, base, secant=False, cap=75.0):
     mceq._phi0 = rng.standard_normal(N)
     mceq.solve(int_grid=np.array([200.0]))
     return mceq._solution
+
+
+@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
+@pytest.mark.parametrize("secant", [False, "require"], ids=["paraxial", "coupled"])
+def test_2d_mkl_matches_cpu(base_config, secant):
+    """MKL ETD2 on the 2D stitched matrix matches the CPU kernels to round-off
+    (the two order the partial sums of a row differently)."""
+    sol_cpu = _solve("cpu_etd2", base_config, secant)
+    sol_mkl = _solve("mkl_etd2", base_config, secant)
+    assert np.isfinite(sol_mkl).all()
+    np.testing.assert_allclose(sol_cpu, sol_mkl, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.skipif(not config.has_cuda, reason="CuPy not available")

@@ -93,8 +93,10 @@ def _solve(s, sec_ops, ri, X, phi0, nsteps=4000, backend="cpu", fp=64):
     return sol
 
 
-@pytest.mark.parametrize("backend", ["cpu", CUDA])
+@pytest.mark.parametrize("backend", ["cpu", "mkl", CUDA])
 def test_paraxial_route_matches_expm(system, backend):
+    if backend == "mkl" and not config.has_mkl:
+        pytest.skip("MKL runtime not available")
     phi0 = np.random.default_rng(1).random(N_K * N)
     ref = _reference(system, 0.7, np.eye(N_K * N), 1.5, phi0)
     sol = _solve(system, None, 0.7, 1.5, phi0, backend=backend)
@@ -228,13 +230,16 @@ def test_cuda_band_is_uploaded_with_the_operator(system, monkeypatch):
     assert np.isfinite(sol).all()
 
 
-def test_step_loop_runs_openblas_serial_on_host(system, monkeypatch):
-    """Inside the step loop of the host backend OpenBLAS runs at one thread;
-    the pools after the loop are untouched."""
+@pytest.mark.parametrize("backend", ["cpu", "mkl"])
+def test_step_loop_runs_openblas_serial_on_host(system, backend, monkeypatch):
+    """Inside the step loop of a host backend OpenBLAS runs at one thread and
+    MKL keeps its pool; the pools after the loop are untouched."""
     from threadpoolctl import ThreadpoolController, threadpool_limits
 
     import MCEq.solvers.etd2 as etd2
 
+    if backend == "mkl" and not config.has_mkl:
+        pytest.skip("MKL runtime not available")
     seen = []
     make = etd2.make_backend
 
@@ -243,7 +248,7 @@ def test_step_loop_runs_openblas_serial_on_host(system, monkeypatch):
         stage = be.diag_factors
 
         def diag_factors(*a):
-            seen.append(ThreadpoolController().info())
+            seen.append((ThreadpoolController().info(), mkl_threads()))
             return stage(*a)
 
         be.diag_factors = diag_factors
@@ -254,15 +259,20 @@ def test_step_loop_runs_openblas_serial_on_host(system, monkeypatch):
     def threads(info, api):
         return {p["num_threads"] for p in info if p["internal_api"] == api}
 
+    def mkl_threads():
+        lib = config.mkl
+        return None if lib is None else lib.mkl_get_max_threads()
+
     phi0 = np.random.default_rng(4).random(N_K * N)
     with threadpool_limits(limits=2, user_api="blas"):
         before = ThreadpoolController().info()
         if not threads(before, "openblas"):
             pytest.skip("numpy is not linked against OpenBLAS")
-        _solve(system, None, 0.7, 0.1, phi0, nsteps=3)
-        after = ThreadpoolController().info()
-    assert threads(seen[0], "openblas") == {1}
-    assert threads(after, "openblas") == {2}
+        _solve(system, None, 0.7, 0.1, phi0, nsteps=3, backend=backend)
+        after = ThreadpoolController().info(), mkl_threads()
+    assert threads(seen[0][0], "openblas") == {1}
+    assert seen[0][1] == after[1]
+    assert threads(after[0], "openblas") == {2}
 
 
 def test_skewed_cluster_basis_falls_back_to_schur():

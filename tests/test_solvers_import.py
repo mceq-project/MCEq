@@ -1,10 +1,11 @@
 """`import MCEq.solvers` stays cheap on a machine with no accelerator.
 
-The package pulls in both backend modules through
-``MCEq.solvers.backends.make_backend``, so a dlopen, a cupy import or a hardware
-probe at the top of either would be paid by every user -- including one on a
-machine without a GPU. Each backend defers that work into the constructor or
-the function that needs it. This is the gate that keeps it there.
+The package pulls in every backend module through
+``MCEq.solvers.backends.make_backend``, so a dlopen, a cupy import or a hardware probe
+at the top of any one of them would be paid by every user -- including one who
+only ever runs the CPU kernels, and one on a machine where the library is not
+installed at all. Each backend defers that work into the constructor or the
+function that needs it. This is the gate that keeps it there.
 
 The check runs in a fresh interpreter: by the time a pytest session reaches
 this file it has already imported MCEq, and quite possibly cupy, so nothing
@@ -20,16 +21,10 @@ import textwrap
 #: Lazily-resolved ``MCEq.config`` attributes that probe the platform. The
 #: module's ``__getattr__`` caches each answer as a real module attribute, so a
 #: name present in ``config.__dict__`` is one whose probe has run.
-PROBES = ("has_cuda", "has_cpu_kernels", "kernel_config")
+PROBES = ("has_mkl", "has_cuda", "has_cpu_kernels", "mkl_path", "kernel_config")
 
 #: Shared objects no backend may pull into the address space at import time.
-ACCELERATOR_LIBS = (
-    "libetd2_kernels",
-    "libcudart",
-    "libcublas",
-    "libnvrtc",
-    "libcusparse",
-)
+ACCELERATOR_LIBS = ("libmkl", "libcudart", "libcublas", "libnvrtc", "libcusparse")
 
 REPORT = textwrap.dedent(
     """
@@ -52,6 +47,7 @@ REPORT = textwrap.dedent(
                     m for m in ("cupy", "MCEq.solvers._kernels.etd2")
                     if m in sys.modules
                 ),
+                "mkl_handle": config.mkl is not None,
                 "probes": sorted(n for n in {probes!r} if n in config.__dict__),
                 "libs": sorted(
                     {{lib for lib in {libs!r} if lib in maps}}
@@ -75,6 +71,10 @@ def test_importing_solvers_touches_no_accelerator():
     assert report["modules"] == [], (
         f"importing MCEq.solvers imported {report['modules']}; a backend module "
         "must not import its library at module level"
+    )
+    assert not report["mkl_handle"], (
+        "importing MCEq.solvers loaded libmkl_rt; the handle belongs to the "
+        "first MklSparseMatrix, not to the import"
     )
     assert report["probes"] == [], (
         f"importing MCEq.solvers resolved {report['probes']}; a backend module "

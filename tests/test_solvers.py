@@ -5,6 +5,11 @@ import pytest
 
 from MCEq import config
 
+#: The MKL backend as a parameter, skipped without ``libmkl_rt``.
+MKL = pytest.param(
+    "mkl", marks=pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
+)
+
 
 # ---------------------------------------------------------------------------
 # ETD2 tests
@@ -486,9 +491,44 @@ def test_solve_etd2_rejects_unknown_backend():
         )
 
 
+@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
+@pytest.mark.parametrize("K", [1, 4, 16])
+def test_solve_etd2_mkl_multirhs_matches_cpu_multirhs_toy(K):
+    """MKL multi-RHS columns match the CPU kernels to rounding."""
+    import scipy.sparse as sp
+
+    from MCEq.solvers import solve_etd2
+
+    rng = np.random.default_rng(7)
+    nsteps = 30
+    size = 24
+    dX = np.full(nsteps, 0.1)
+    rho_inv = np.linspace(1.0, 2.0, nsteps)
+
+    A = rng.standard_normal((size, size)) * 0.05
+    A[np.abs(A) < 0.02] = 0.0
+    A -= np.diag(np.abs(A).sum(axis=1) + 0.1)
+    B = rng.standard_normal((size, size)) * 0.02
+    B[np.abs(B) < 0.01] = 0.0
+    B -= np.diag(np.abs(B).sum(axis=1) + 0.05)
+    int_m = sp.csr_matrix(A)
+    dec_m = sp.csr_matrix(B)
+
+    phi0_multi = rng.uniform(0.1, 1.0, size=(size, K))
+
+    sol_cpu, _ = solve_etd2(
+        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="cpu"
+    )
+    sol_mkl, _ = solve_etd2(
+        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="mkl"
+    )
+    np.testing.assert_allclose(sol_mkl, sol_cpu, rtol=1e-12, atol=0)
+
+
 @pytest.mark.parametrize("K", [1, 4])
-def test_solve_etd2_fp32_matches_fp64_multirhs_toy(K):
-    """The host backend at fp32 hold 1e-4 rel-L2 vs the fp64 reference."""
+@pytest.mark.parametrize("backend", ["cpu", MKL])
+def test_solve_etd2_fp32_matches_fp64_multirhs_toy(backend, K):
+    """The host backends at fp32 hold 1e-4 rel-L2 vs the fp64 reference."""
     import scipy.sparse as sp
 
     from MCEq.solvers import solve_etd2
@@ -521,12 +561,12 @@ def test_solve_etd2_fp32_matches_fp64_multirhs_toy(K):
         dec_m,
         phi0_multi,
         [],
-        backend="cpu",
+        backend=backend,
         dtype=np.float32,
     )
     assert sol_f32.dtype == np.float64  # the driver hands back fp64
     rel_l2 = np.linalg.norm(sol_f32 - sol_numpy) / max(np.linalg.norm(sol_numpy), 1e-30)
-    assert rel_l2 < 1e-4, f"fp32 (K={K}) vs fp64 rel-L2 = {rel_l2:.3e}"
+    assert rel_l2 < 1e-4, f"{backend} fp32 (K={K}) vs fp64 rel-L2 = {rel_l2:.3e}"
 
 
 def test_solve_etd2_fp32_below_normal_range():
@@ -926,6 +966,86 @@ def _uniform_path_theta60(mceq, h=5.0):
     ri = mceq.density_model.r_X2rho
     rho_inv = np.array([ri(Xs[i] + 0.5 * dX[i]) for i in range(len(dX))])
     return len(dX), dX, rho_inv
+
+
+@pytest.mark.xdist_group("full_db")
+@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
+def test_etd2_mkl_matches_cpu_real(mceq_sib21_full_db):
+    """Equivalence test on real MCEq matrices: the MKL backend vs the CPU
+    kernels. Both are CSR products that differ only in the order of the
+    partial sums, so they agree to round-off."""
+    from MCEq.operators.compiled import compile_operator, split_diagonal
+    from MCEq.solvers import etd2_driver, mkl_backend, solve_etd2
+
+    mceq = mceq_sib21_full_db
+    nsteps, dX, rho_inv = _uniform_path_theta60(mceq)
+    grid_idcs = []
+    phi0 = mceq._phi0.copy()
+
+    sol_cpu, _ = solve_etd2(
+        nsteps,
+        dX,
+        rho_inv,
+        mceq.int_m,
+        mceq.dec_m,
+        phi0.copy(),
+        grid_idcs,
+        backend="cpu",
+    )
+
+    _, _, int_off, dec_off = split_diagonal(mceq.int_m, mceq.dec_m)
+    assert int_off.nnz > 0 and dec_off.nnz > 0, (
+        "real matrices should have non-empty off-diagonals"
+    )
+    # The MKL handles come from the backend factory, not from the entry
+    # point: bind the backend here and run the driver on it
+    be = mkl_backend(compile_operator(mceq.int_m, mceq.dec_m))
+    try:
+        sol_mkl, _ = etd2_driver(nsteps, dX, rho_inv, be, phi0.copy(), grid_idcs)
+    finally:
+        be.close()
+
+    assert np.all(np.isfinite(sol_mkl)), "mkl_etd2 produced non-finite values"
+    rel_l2 = np.linalg.norm(sol_mkl - sol_cpu) / max(np.linalg.norm(sol_cpu), 1e-30)
+    tol = 1e-12
+    assert rel_l2 < tol, (
+        f"mkl_etd2 vs cpu_etd2 rel-L2 = {rel_l2:.3e} (expected < {tol})"
+    )
+
+
+@pytest.mark.xdist_group("full_db")
+@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
+def test_etd2_mkl_stable_at_high_zenith():
+    """Regression: MKL ETD2 must stay finite at theta=89 deg.
+
+    Mirrors the cpu_etd2 stability test — at extreme zenith the
+    diagonal-exact treatment is the only thing keeping the integrator
+    stable. e±/γ disabled per the EM-cascade caveat.
+    """
+    import crflux.models as pm
+
+    from MCEq.core import MCEqRun
+
+    saved = list(config.adv_set.get("disabled_particles", []))
+    saved_kernel = config.kernel_config
+    saved_db = config.mceq_db_fname
+    config.adv_set["disabled_particles"] = [11, -11]
+    config.mceq_db_fname = "mceq_db_lext_dpm193_v143.h5"
+    try:
+        mceq = MCEqRun(
+            interaction_model="SIBYLL21",
+            theta_deg=89.0,
+            primary_model=(pm.HillasGaisser2012, "H3a"),
+        )
+        config.kernel_config = "mkl_etd2"
+        mceq.integration_path = None
+        mceq.solve()
+        phi = mceq._solution
+        assert np.all(np.isfinite(phi)), "MKL ETD2 blew up at theta=89 deg"
+    finally:
+        config.adv_set["disabled_particles"] = saved
+        config.kernel_config = saved_kernel
+        config.mceq_db_fname = saved_db
 
 
 def _per_species_max_rel(mceq, ref, new, floor=1e-12):
