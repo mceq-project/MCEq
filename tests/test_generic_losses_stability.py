@@ -12,7 +12,7 @@ generic proton curve to its tabulated boost range in
 ``ParticleManager.set_continuous_losses``.
 
 The fixture mirrors the repro driver (p @ 5.6e9 GeV, theta 60, e_min 1e-3,
-numpy_etd2, ``disabled_particles`` cleared as in the Xmax-3panel driver whose
+cpu_etd2, ``disabled_particles`` cleared as in the Xmax-3panel driver whose
 observable is the e+- deposit). Its two databases are not released; point
 ``MCEQ_GENERIC_LOSSES_DB_DIR`` at a directory holding them, else all three
 tests skip.
@@ -41,7 +41,7 @@ pytestmark = pytest.mark.xdist_group("generic_losses_stability")
 
 @pytest.fixture(scope="module")
 def v13_hadronic_run():
-    """The repro driver: coupled hadronic p @ 5.6e18 eV, theta 60, numpy_etd2.
+    """The repro driver: coupled hadronic p @ 5.6e18 eV, theta 60, cpu_etd2.
 
     Config exactly as in ``inputs/nan_repro.py`` plus the driver's
     ``disabled_particles = []`` (the shipped default keeps e+- out of the
@@ -88,7 +88,7 @@ def v13_hadronic_run():
         config.generic_losses_all_charged = True
         config.mceq_db_fname = str(V13_DB)
         config.data_dir = pathlib.Path("")
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         config.em_db_fname = str(EM_DB)
         config.adv_set["disabled_particles"] = []
 

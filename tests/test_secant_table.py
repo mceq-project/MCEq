@@ -17,11 +17,7 @@ from MCEq.operators.secant_table import (
     run_mode,
 )
 
-KERNELS = ["numpy_etd2"] + [
-    k
-    for k, ok in (("mkl_etd2", detect.has_mkl), ("cuda_etd2", detect.has_cuda))
-    if ok()
-]
+KERNELS = ["cpu_etd2"] + (["cuda_etd2"] if detect.has_cuda() else [])
 
 
 def _write_table(path, mceq, zeniths, values, X=(1.0, 100.0, 1000.0), **attrs):

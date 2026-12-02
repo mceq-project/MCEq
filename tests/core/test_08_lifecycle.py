@@ -35,10 +35,9 @@ def test_mceqrun_no_refcycle_or_handle_leak_across_instances():
     """Successive MCEqRun constructions must release backend handles.
 
     Regression for the bound-method reference cycle (PR #163) and the
-    explicit-close path in :meth:`MCEqRun._build_kernel_dispatch`. On
-    macOS Accelerate this used to overflow ``SIZE_MSTORE=10`` after ~5
-    instances; on MKL it used to leak per-instance MKL handles. Run
-    enough iterations to exceed both budgets if anything regresses.
+    explicit-close path in :meth:`MCEqRun._build_kernel_dispatch`. Runs
+    enough iterations that a per-instance leak of backend buffers would
+    show.
     """
     import gc
 

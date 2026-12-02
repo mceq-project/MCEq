@@ -87,7 +87,7 @@ def test_stitched_etd2_matches_per_mode_loop(mceq_2d):
         dec_m,
         phi0_stacked.copy(),
         grid_idcs,
-        backend="numpy",
+        backend="cpu",
     )
 
     # Per-mode reference
@@ -103,7 +103,7 @@ def test_stitched_etd2_matches_per_mode_loop(mceq_2d):
             dec_m_k,
             phi0.copy(),
             grid_idcs,
-            backend="numpy",
+            backend="cpu",
         )
         out_per_mode[k * N : (k + 1) * N] = out_k
 

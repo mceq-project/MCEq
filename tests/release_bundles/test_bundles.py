@@ -77,7 +77,7 @@ def _configure(monkeypatch, primary, data_dir, **extra):
         "mceq_db_fname": str(primary),
         "data_dir": Path(data_dir),
         "mceq_db_manifest": MANIFEST,
-        "kernel_config": "numpy_etd2",
+        "kernel_config": "cpu_etd2",
         "enable_em": False,
         "enable_default_tracking": False,
         "density_model": ("CORSIKA", ("USStd", None)),

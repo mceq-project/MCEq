@@ -114,44 +114,6 @@ def test_no_error_when_old_db_absent(tmp_path, monkeypatch):
         download.ensure_db_available(cfg)  # must not raise
 
 
-# ---------------------------------------------------------------------------
-# MKL library load
-# ---------------------------------------------------------------------------
-
-
-class PreFspathCDLL:
-    """``ctypes.CDLL.__init__`` as CPython < 3.12 has it, on Windows.
-
-    The ``os.fspath`` call landed in 3.12; before it, the DLL-search-path
-    branch subscripts the argument directly, so anything but a string raises
-    ``TypeError: argument of type 'WindowsPath' is not iterable``. Standing in
-    for the real loader lets a Linux run reject a ``Path`` the way Windows on
-    3.10/3.11 does.
-    """
-
-    def __init__(self, name, *args, **kwargs):
-        assert isinstance(name, str), (
-            f"cdll.LoadLibrary got a {type(name).__name__}; ctypes calls "
-            "os.fspath on it only from CPython 3.12"
-        )
-        self.loaded = "/" in name or "\\" in name  # TypeError on a PathLike
-
-
-def test_load_mkl_passes_a_string_path(monkeypatch):
-    """``load_mkl`` hands ``LoadLibrary`` a ``str``: the Windows loader on
-    Python 3.10/3.11 cannot take the ``Path`` from ``detect.mkl_library_path``.
-    """
-    import ctypes
-
-    monkeypatch.setattr(cfg, "mkl", None)
-    monkeypatch.setattr(cfg.detect, "has_mkl", lambda: True)
-    monkeypatch.setattr(ctypes.cdll, "_dlltype", PreFspathCDLL)
-
-    cfg.load_mkl()
-
-    assert isinstance(cfg.mkl, PreFspathCDLL)
-
-
 @pytest.mark.parametrize("failure", [None, "truncated", "stream"])
 def test_download_publishes_only_complete_file(tmp_path, monkeypatch, failure):
     """Readers keep the old database throughout a download, including failures."""
@@ -217,7 +179,7 @@ def test_default_thread_count_honours_the_environment(env, expected):
     }
     clean.update(env)
     out = subprocess.run(
-        [sys.executable, "-c", "from MCEq import config; print(config.mkl_threads)"],
+        [sys.executable, "-c", "from MCEq import config; print(config.threads)"],
         env=clean,
         capture_output=True,
         text=True,

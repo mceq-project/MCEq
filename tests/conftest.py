@@ -21,7 +21,7 @@ _SNAPSHOT_KEYS = (
     "muon_helicity_dependence",
     "debug_level",
     "cuda_gpu_id",
-    "mkl_threads",
+    "threads",
     "secant_1d_table",
     "secant_theta_transport",
     "e_min",
@@ -49,22 +49,18 @@ def _restore_config(saved):
     module attribute the same dict object forever and so stays correct if a
     future caller does hold a reference.
 
-    ``mkl_threads`` is process-wide BLAS state, so it is put back through
-    ``config.set_mkl_threads`` -- and only when it actually changed, because
-    that call re-registers the threadpoolctl limiter (and dlopens ``libmkl_rt``
-    on its first use in the process; ``load_mkl`` returns early afterwards).
-    ``set_mkl_threads`` is safe when MKL is absent (it checks ``mkl is not
-    None``). ``config.has_mkl`` is deliberately not read here: it is a lazy
-    probe with side effects.
+    ``threads`` is process-wide BLAS state, so it is put back through
+    ``config.set_threads`` -- and only when it actually changed, because that
+    call re-registers the threadpoolctl limiter.
     """
     config.adv_set.clear()
     config.adv_set.update(saved["adv_set"])
     for key in _SNAPSHOT_KEYS:
-        if key == "mkl_threads":
+        if key == "threads":
             continue
         setattr(config, key, saved[key])
-    if config.mkl_threads != saved["mkl_threads"]:
-        config.set_mkl_threads(saved["mkl_threads"])
+    if config.threads != saved["threads"]:
+        config.set_threads(saved["threads"])
 
 
 def _apply_session_config():
@@ -79,8 +75,6 @@ def _apply_session_config():
     config.mceq_db_fname = CI_DATABASE
     config.adv_set["disabled_particles"] = []
     config.muon_helicity_dependence = True
-    if config.has_mkl:
-        config.set_mkl_threads(2)
 
 
 #: The database the whole suite runs on: the release data cut to the 31-bin

@@ -43,7 +43,7 @@ def _solve(toy, A, nsteps, phi, tangent=None):
     dX = np.full(nsteps, depth / nsteps)
     rho_inv = 0.5 + 0.5 * (np.arange(nsteps) + 0.5) * depth / nsteps
     op = compile_operator(sp.csr_matrix(A), sp.csr_matrix(toy.B), None)
-    be = make_backend(op, "numpy", np.float64, 0)
+    be = make_backend(op, "cpu", np.float64, 0)
     try:
         return etd2_driver(nsteps, dX, rho_inv, be, phi, [], tangent=tangent)[0]
     finally:
@@ -108,7 +108,7 @@ def test_binding_is_kept_per_operator_and_dtype(toy):
     G.data *= 10.0  # the operator keeps its own copy
     np.testing.assert_array_equal(t._mats[0].toarray(), toy.G_off)
     op = compile_operator(sp.csr_matrix(toy.A), sp.csr_matrix(toy.B), None)
-    be = make_backend(op, "numpy", np.float64, 0)
+    be = make_backend(op, "cpu", np.float64, 0)
     try:
         sources = t.bind(be, np.float64)
         assert t.bind(be, np.float64) is sources
@@ -214,7 +214,7 @@ def test_legendre_secant_off_diagonal_equals_finite_differences(mceq_2d_secant):
         op = compile_operator(
             M, run.dec_m, sec_ops, band=run.matrix_builder.dEdx_band, mode_mix=mix
         )
-        be = make_backend(op, "numpy", np.float64, 0)
+        be = make_backend(op, "cpu", np.float64, 0)
         try:
             return etd2_driver(
                 nsteps, dX[:nsteps], rho_inv[:nsteps], be, phi, [], tangent=tangent
