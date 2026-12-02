@@ -7,6 +7,7 @@ from time import time
 import numpy as np
 
 from MCEq import config
+from MCEq.config import detect
 from MCEq.geometry.cutoff import AZIMUTH_SAMPLES_DEG, get_cutoff_map
 from MCEq.initial_state import fill_nucleons
 from MCEq.misc import info
@@ -26,7 +27,7 @@ def _default_carousel_K(K):
     none is given. CPU: ``min(K // 2, 16)``; wider steps leave more lanes idle
     than the multi-column product saves. CUDA: the largest power of two up to
     ``K / 4``, at most 64, the widest tuned SpMM kernel."""
-    if config.kernel_config == "cuda_etd2":
+    if detect.kernel_name(config.kernel_config) == "cuda_etd2":
         return 1 << min(6, max(0, (K // 4).bit_length() - 1))
     return max(1, min(K // 2, 16))
 
@@ -98,7 +99,7 @@ def resolve_dtype(dtype=None, where="solve"):
     """``dtype`` if given, else float32 when the kernel is CUDA and
     ``config.cuda_fp_precision`` is 32, else float64."""
     if dtype is None:
-        on_cuda = config.kernel_config.lower() in ("cuda", "cuda_etd2")
+        on_cuda = detect.kernel_name(config.kernel_config) == "cuda_etd2"
         fp = int(config.cuda_fp_precision) if on_cuda else 64
         if fp not in (32, 64):
             raise ValueError(f"config.cuda_fp_precision must be 32 or 64, got {fp}")
@@ -302,7 +303,7 @@ class BatchSolver:
         """Warn on the CUDA float32 low-energy 2D secant precision regime."""
         if (
             dtype == np.dtype(np.float32)
-            and config.kernel_config.lower() in ("cuda", "cuda_etd2")
+            and detect.kernel_name(config.kernel_config) == "cuda_etd2"
             and self._mceq_db.is_2d
             and sec_ops is not None
             and self.e_bins[0] <= 0.1 * (1.0 + 1e-12)

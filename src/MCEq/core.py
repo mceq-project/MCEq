@@ -1059,8 +1059,8 @@ class MCEqRun(BatchSolver):
         """Solver backend of ``kernel_config`` for the compiled operator, cached
         per kernel, precision and coupling; rebuilt when the operator or the
         CUDA device changes."""
-        kernel = config.kernel_config.lower()
-        on_cuda = detect.ALIASES.get(kernel, kernel) == "cuda_etd2"
+        kernel = detect.kernel_name(config.kernel_config)
+        on_cuda = kernel == "cuda_etd2"
         op = self._compiled_operator(sec_ops)
         op_dtype = None
         if on_cuda and config.cuda_operator_precision is not None:
@@ -1099,8 +1099,8 @@ class MCEqRun(BatchSolver):
     ):
         """Integrate with :func:`MCEq.solvers.imex_driver` (on the GPU with a CUDA
         ``kernel_config``); the stepper is cached per matrices and ``sec_ops``."""
-        kernel = config.kernel_config.lower()
-        on_cuda = detect.ALIASES.get(kernel, kernel) == "cuda_etd2"
+        kernel = detect.kernel_name(config.kernel_config)
+        on_cuda = kernel == "cuda_etd2"
         key = (self.int_m, self.dec_m, sec_ops, self._cuda_device if on_cuda else None)
         cached = self.__dict__.get("_imex_cache")
         if cached is None or any(a is not b for a, b in zip(cached[0], key)):
