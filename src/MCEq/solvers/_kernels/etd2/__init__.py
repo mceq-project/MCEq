@@ -1,18 +1,24 @@
-"""ctypes bindings of the compiled ETD2 predictor and corrector (``etd2_kernels.c``), fp64 and fp32.
+"""ctypes bindings of the compiled ETD2 stages, fp64 and fp32: predictor and
+corrector (``etd2_kernels.c``), diagonal factors (``diag_factors.c``) and the
+off-diagonal CSR product (``csr_apply_off.c``).
 
 The formulas are those of :mod:`MCEq.solvers.numerics`, over the row-major
-``(dim, K)`` state. Every kernel takes ``(dim, K, per_lane, *pointers)``: ``per_lane`` says
+``(dim, K)`` state. The stage kernels take ``(dim, K, per_lane, *pointers)``: ``per_lane`` says
 whether the factor arrays are ``(dim, K)``, one integration path per lane, or
 ``(dim,)``, one path shared by all of them.
 """
 
 import os
 import sysconfig
-from ctypes import POINTER, c_double, c_float, c_int, cdll
+from ctypes import POINTER, c_double, c_float, c_int, c_longlong, cdll
 
 _base = os.path.dirname(os.path.abspath(__file__))
 _suffix = sysconfig.get_config_var("EXT_SUFFIX")
 assert _suffix is not None, "Shared lib suffix was not identified."
+
+# OpenMP workers sleep between calls instead of spinning, which would starve
+# the BLAS threads of the dense stages; read when the runtime loads.
+os.environ.setdefault("OMP_WAIT_POLICY", "passive")
 
 _lib = None
 for _fn in os.listdir(_base):
@@ -41,9 +47,28 @@ etd2_corrector_f64 = _bind("etd2_corrector_f64", POINTER(c_double))
 etd2_predictor_f32 = _bind("etd2_predictor_f32", POINTER(c_float))
 etd2_corrector_f32 = _bind("etd2_corrector_f32", POINTER(c_float))
 
+# out = acc out + A x + ri (B x) on row-major (dim, K) buffers; A, B in CSR
+# with int64 row pointers
+for _sfx, _fl in (("f64", c_double), ("f32", c_float)):
+    _f = getattr(_lib, "csr_apply_off_" + _sfx)
+    _f.restype = c_int
+    _f.argtypes = [c_int, POINTER(c_int), c_int]
+    _f.argtypes += [POINTER(c_longlong), POINTER(c_int), POINTER(_fl)] * 2
+    _f.argtypes += [POINTER(_fl), c_int, c_int, POINTER(_fl), POINTER(_fl), c_int]
+csr_apply_off_f64, csr_apply_off_f32 = _lib.csr_apply_off_f64, _lib.csr_apply_off_f32
+
+# eD, h phi1, h phi2 of z = h (d_int + ri d_dec), fp64
+etd2_diag_factors = _lib.etd2_diag_factors
+etd2_diag_factors.restype = c_int
+etd2_diag_factors.argtypes = [c_int, c_int, c_int, c_double, c_double]
+etd2_diag_factors.argtypes += [POINTER(c_double)] * 7 + [c_int]
+
 __all__ = [
+    "csr_apply_off_f32",
+    "csr_apply_off_f64",
     "etd2_corrector_f32",
     "etd2_corrector_f64",
+    "etd2_diag_factors",
     "etd2_predictor_f32",
     "etd2_predictor_f64",
 ]
