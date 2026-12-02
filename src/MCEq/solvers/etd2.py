@@ -242,9 +242,10 @@ def etd2_driver(
     def from_layout(x):
         return x if lay.inv_perm is None else x[xp.asarray(lay.inv_perm)]
 
-    # fp32 carries s phi (see :func:`_fp32_scale`); undone on the way out
+    # fp32 carries s phi (see :func:`_fp32_scale`); undone in fp64 on the way
+    # out, since the high-energy fluxes are below the fp32 range
     scale = 1.0 if fp64 else _fp32_scale(phi, phi0_per_pixel)
-    phc[:] = to_layout(be.asarray(scale * phi.reshape(dim, K)))
+    phc[:] = to_layout(be.asarray(scale * np.asarray(phi, np.float64).reshape(dim, K)))
 
     # the path, uploaded once: fp64 for the factor stage, the state dtype
     # for the SpMM
@@ -348,7 +349,7 @@ def etd2_driver(
 
     if schedule is not None:
         sol_pixel = xp.empty((dim, schedule.K_total), dtype=dtype)
-        phi0_pp = to_layout(be.asarray(scale * phi0_per_pixel))
+        phi0_pp = to_layout(be.asarray(scale * np.asarray(phi0_per_pixel, np.float64)))
         if coupled:
             rotate(phi0_pp, Vi)
         rs, cs = schedule.reset_t_starts, schedule.record_t_starts
@@ -411,18 +412,21 @@ def etd2_driver(
     if schedule is not None:
         if coupled:
             rotate(sol_pixel, V)
-        return be.to_host(from_layout(sol_pixel)) / scale
+        return np.asarray(be.to_host(from_layout(sol_pixel)), np.float64) / scale
     if coupled:
         rotate(phc, V)
         for snapshot in grid_sol:
             rotate(snapshot, V)
-    sol = be.to_host(from_layout(phc)) / scale
+    sol = np.asarray(be.to_host(from_layout(phc)), np.float64) / scale
     grid = np.array([])
     if grid_sol:
         grid = xp.stack(grid_sol)
         grid = (
-            be.to_host(
-                grid if lay.inv_perm is None else grid[:, xp.asarray(lay.inv_perm)]
+            np.asarray(
+                be.to_host(
+                    grid if lay.inv_perm is None else grid[:, xp.asarray(lay.inv_perm)]
+                ),
+                np.float64,
             )
             / scale
         )

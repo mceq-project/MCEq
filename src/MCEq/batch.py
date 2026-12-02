@@ -386,7 +386,7 @@ class BatchSolver:
           int_grid (list | None): X values of the snapshots (``conditions=None`` only).
           grid_var (str): only ``"X"`` is supported.
           dtype (np.float32 | np.float64 | None): precision of the state
-            buffers, default as in :meth:`solve`.
+            buffers, default as in :meth:`solve`; the solution is float64.
           carousel_K (int | None): pipeline width, default
             :func:`_default_carousel_K`.
           path_workers (int): fork-pool size for building the paths; not with
@@ -486,7 +486,6 @@ class BatchSolver:
             sol, grid_sol = self._run_imex(
                 nsteps, dX, rho_inv, phi0_mat, grid_idcs, sec_ops, tangent=tangent
             )
-            sol, grid_sol = sol.astype(dtype), grid_sol.astype(dtype)
         elif shared:
             nsteps, dX, rho_inv, grid_idcs = paths[0]
             info(2, f"solve_batch: shared path, K={K}, nsteps={nsteps}")
@@ -494,7 +493,7 @@ class BatchSolver:
                 nsteps,
                 dX,
                 rho_inv,
-                phi0_mat.astype(dtype, copy=True),
+                phi0_mat.copy(),
                 grid_idcs,
                 dtype=dtype,
                 sec_ops=sec_ops,
