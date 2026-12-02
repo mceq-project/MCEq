@@ -7,7 +7,7 @@ paraxial approximation). For populations in local production/loss
 equilibrium (sub-GeV hadrons and muons) this over-predicts the wide-angle
 density by exactly ``sec(theta)``.
 
-Solution: multiplication by ``g(mu) = 1 / max(mu, cos theta_cap)`` in angle
+Solution: multiplication by ``g(mu) = 1 / max(mu, cos theta_max)`` in angle
 space is the constant mode-coupling matrix ``S = I + T = M[g]`` on the
 Legendre moments (:func:`MCEq.operators.legendre.path_elongation`, exact by
 quadrature). The corrected transport right-multiplies the per-mode blocks::
@@ -25,7 +25,7 @@ none: elongating the ionization path but not the decay path would change
 the mu -> nu balance by cos(theta).
 
 All angles are relative to the shower axis, like the angular modes
-themselves, so the operator and the choice of ``theta_cap`` are
+themselves, so the operator and the choice of ``theta_max`` are
 independent of the axis' zenith angle.
 
 The coupling is applied in the step loop, not stitched into the CSR: the
@@ -52,7 +52,7 @@ _CLUSTER_RTOL = 3 * _PAIR_SPLIT_MAX
 def _canonical_basis(S_P, lam, V, l_P):
     """A real basis of ``S_P`` that does not depend on round-off.
 
-    Directions beyond the cap all see the same ``sec(theta_cap)``, so a large
+    Directions beyond ``theta_max`` all see the same ``sec(theta_max)``, so a large
     cluster of ``S_P`` is degenerate (33 of 65 eigenvalues on the 90-mode
     grid at 75 deg) and LAPACK returns an arbitrary basis of it, which
     changes with the BLAS thread count; so does the phase of a complex
@@ -100,12 +100,12 @@ def _canonical_basis(S_P, lam, V, l_P):
     return Vr, Vi, np.einsum("ij,ji->i", Vi, S_P @ Vr)
 
 
-def legendre_coupling(l_grid, theta_cap_deg):
+def legendre_coupling(l_grid, theta_max_deg):
     """``T = G - 1`` on the dense rows of the Legendre grid, zero elsewhere.
 
-    ``G`` is the exact multiplication by ``1 / max(mu, mu_cap)`` of
+    ``G`` is the exact multiplication by ``1 / max(mu, mu_min)`` of
     :func:`MCEq.operators.legendre.path_elongation`. Its dense rows reach
-    far beyond the dense block (``g`` has a kink at ``mu_cap``), so they are
+    far beyond the dense block (``g`` has a kink at ``mu_min``), so they are
     taken against every ``l <= l_grid[-1]`` and mapped onto all modes by the
     cubic interpolation in ``l`` of
     :func:`MCEq.operators.legendre.l_interpolation`. The sparse rows stay
@@ -116,16 +116,16 @@ def legendre_coupling(l_grid, theta_cap_deg):
     n_d = dense_count(l_grid)
     l_int = np.arange(int(l_grid[-1]) + 1)
     T = np.zeros((len(l_grid), len(l_grid)))
-    G = path_elongation(len(l_int) - 1, theta_cap_deg, n_rows=n_d)
+    G = path_elongation(len(l_int) - 1, theta_max_deg, n_rows=n_d)
     T[:n_d] = G @ l_interpolation(l_grid, l_int)
     T[:n_d, :n_d] -= np.eye(n_d)
     return T
 
 
-def build_secant_kernel_ops(l_grid, e_centers, n_species, theta_cap_deg, e_max=None):
+def build_secant_kernel_ops(l_grid, e_centers, n_species, theta_max_deg, e_max=None):
     """Assemble the constant data the secant ETD2RK kernel needs.
 
-    ``theta_cap_deg`` lies in [0, 90); the coupling applies to state columns
+    ``theta_max_deg`` lies in [0, 90); the coupling applies to state columns
     with E_kin < ``e_max`` (all if None).
 
     Returns a dict with::
@@ -142,8 +142,8 @@ def build_secant_kernel_ops(l_grid, e_centers, n_species, theta_cap_deg, e_max=N
                     E_kin < e_max
       n_k        -- number of angular modes
     """
-    theta_cap_deg = float(theta_cap_deg)
-    T = legendre_coupling(l_grid, theta_cap_deg)
+    theta_max_deg = float(theta_max_deg)
+    T = legendre_coupling(l_grid, theta_max_deg)
     P = np.arange(dense_count(l_grid))
     T_P = T[P, :]
     T_PP = T[np.ix_(P, P)]
@@ -155,7 +155,7 @@ def build_secant_kernel_ops(l_grid, e_centers, n_species, theta_cap_deg, e_max=N
             "secant coupling: S_P eigenvalues not positive-real "
             f"(min real {lam.real.min():.3e}, "
             f"max |imag|/real {split.max():.3e}) at "
-            f"theta_cap_deg = {theta_cap_deg:g}."
+            f"theta_max_deg = {theta_max_deg:g}."
         )
     V, Vi, lam = _canonical_basis(S_P, lam, V, l_grid[P])
     info(

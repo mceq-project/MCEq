@@ -30,10 +30,10 @@ def test_secant_cap_validation():
     and the Legendre coupling is well defined down to 0 (no elongation)."""
 
     def cap_for(value):
-        config.secant_theta_cap_deg = value
-        return config.secant_theta_cap()
+        config.secant_theta_max_deg = value
+        return config.secant_theta_max()
 
-    saved = config.secant_theta_cap_deg
+    saved = config.secant_theta_max_deg
     try:
         assert cap_for(75.0) == 75.0  # the default
         assert cap_for(62.5) == 62.5  # any float in range passes through
@@ -43,11 +43,11 @@ def test_secant_cap_validation():
             with pytest.raises(ValueError, match=r"\[0, 90\)"):
                 cap_for(bad)
     finally:
-        config.secant_theta_cap_deg = saved
+        config.secant_theta_max_deg = saved
 
 
 def test_secant_cap_default_is_75():
-    assert config.secant_theta_cap_deg == 75.0
+    assert config.secant_theta_max_deg == 75.0
 
 
 def test_secant_enabled_resolution():
@@ -60,3 +60,20 @@ def test_secant_enabled_resolution():
     # Explicit False: off everywhere.
     assert _enabled_for(False, True) is False
     assert _enabled_for(False, False) is False
+
+
+def test_secant_theta_cap_deg_alias():
+    """The pre-rename name still reads and sets theta_max, with a warning."""
+    saved = config.secant_theta_max_deg
+    try:
+        with pytest.warns(DeprecationWarning, match="secant_theta_max_deg"):
+            assert config.secant_theta_cap_deg == saved
+        config.secant_theta_cap_deg = 60.0
+        with pytest.warns(DeprecationWarning, match="secant_theta_max_deg"):
+            assert config.secant_theta_max() == 60.0
+        assert config.secant_theta_max_deg == 60.0
+        config.secant_theta_max_deg = 70.0  # the new name wins afterwards
+        assert config.secant_theta_max() == 70.0
+    finally:
+        config.__dict__.pop("secant_theta_cap_deg", None)
+        config.secant_theta_max_deg = saved

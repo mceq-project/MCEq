@@ -4,7 +4,7 @@ The l = 0 row of the Legendre transport (:mod:`MCEq.operators.legendre`) is
 the 1D equation with every column of species ``j`` -- interaction, decay and
 continuous loss -- multiplied by
 
-    s_j(E, X) = (G a_j)_0 / a_{j,0} = < g(mu) >_j,   g = 1 / max(mu, mu_cap),
+    s_j(E, X) = (G a_j)_0 / a_{j,0} = < g(mu) >_j,   g = 1 / max(mu, mu_min),
 
 the mean path elongation of the current angular distribution of ``j``
 (:func:`MCEq.operators.secant.legendre_coupling`, row 0). Charging the parent
@@ -103,17 +103,17 @@ def run_mode(mceq):
 def elongation_factors(mceq_2d):
     """``s`` of every state column at every recorded depth of a solved 2D run,
     shape ``(n_X, dim)``; 1 above ``config.secant_theta_e_max``, clipped to
-    ``[1, sec(theta_cap)]`` (empty bins carry Gibbs noise)."""
+    ``[1, sec(theta_max)]`` (empty bins carry Gibbs noise)."""
     db = mceq_2d._mceq_db
-    T0 = legendre_coupling(np.asarray(db.k_grid), config.secant_theta_cap())[0]
+    T0 = legendre_coupling(np.asarray(db.k_grid), config.secant_theta_max())[0]
     a = np.asarray(mceq_2d.grid_sol).reshape(-1, db.n_k, mceq_2d.dim_states)
     with np.errstate(invalid="ignore", divide="ignore"):
         s = 1 + np.einsum("l,xln->xn", T0, a) / a[:, 0]
     e_max = config.secant_theta_e_max or np.inf
     gate = np.tile(mceq_2d.e_grid < e_max, mceq_2d.dim_states // len(mceq_2d.e_grid))
     s[:, ~gate] = 1.0
-    s_cap = 1 / np.cos(np.radians(config.secant_theta_cap()))
-    return np.clip(np.nan_to_num(s, nan=1.0), 1.0, s_cap)
+    s_max = 1 / np.cos(np.radians(config.secant_theta_max()))
+    return np.clip(np.nan_to_num(s, nan=1.0), 1.0, s_max)
 
 
 def generate_secant_table(
@@ -135,7 +135,7 @@ def generate_secant_table(
         "low_energy_model": str(db.low_energy_model),
         "he_le_transition": float(db.he_le_transition),
         "he_le_trwidth": float(db.he_le_trwidth),
-        "theta_cap_deg": config.secant_theta_cap(),
+        "theta_max_deg": config.secant_theta_max(),
         "secant_e_max": float(config.secant_theta_e_max or np.inf),
         "database": str(config.mceq_db_fname),
     }

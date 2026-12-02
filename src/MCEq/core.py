@@ -1006,7 +1006,7 @@ class MCEqRun(BatchSolver):
             hash(k_grid.tobytes()),
             hash(e_centers.tobytes()),
             n_species,
-            config.secant_theta_cap(),
+            config.secant_theta_max(),
             config.secant_theta_e_max,
         )
         cached = getattr(self, "_secant_ops_cache", None)
@@ -1015,7 +1015,7 @@ class MCEqRun(BatchSolver):
                 k_grid,
                 e_centers,
                 n_species,
-                config.secant_theta_cap(),
+                config.secant_theta_max(),
                 e_max=config.secant_theta_e_max,
             )
             self._secant_ops_cache = cached = (key, ops)

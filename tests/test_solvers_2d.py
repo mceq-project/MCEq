@@ -34,7 +34,7 @@ _UNSNAPSHOTTED = (
     "muon_helicity_dependence",
     "muon_multiple_scattering",
     "secant_theta_transport",
-    "secant_theta_cap_deg",
+    "secant_theta_max_deg",
 )
 
 
@@ -81,7 +81,7 @@ def _solve(kernel, base, secant=False, cap=75.0):
     config.muon_multiple_scattering = base["muon_multiple_scattering"]
     config.kernel_config = kernel
     config.secant_theta_transport = secant
-    config.secant_theta_cap_deg = cap
+    config.secant_theta_max_deg = cap
     mceq = MCEqRun(
         interaction_model=base["interaction_model"],
         primary_model=None,
