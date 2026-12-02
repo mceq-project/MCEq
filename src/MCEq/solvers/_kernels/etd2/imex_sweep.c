@@ -1,22 +1,29 @@
-/* The IMEX level sweep (MCEq.solvers.imex.LevelSweep). States are in level
- * order, arrays (N, nk, K) row-major, entry values (nnz, nk). For a state r
- * and mode l:
+/* The IMEX level sweep (MCEq.solvers.imex.LevelSweep): one forward sweep of
+ * the lower part of (I - c J) X = rhs, c = gamma h, the GMRES preconditioner
+ * of the IMEX step (docs/solver_math.rst, "Preconditioner", imex-sweep).
+ *
+ * States are in level order, arrays (N, nk, K) row-major, entry values
+ * (nnz, nk). Xs = S X is the sec(theta)-coupled solution that the entries of
+ * later levels read. With d = d_int + ri d_dec, den = 1 - c d and w = d / den
+ * (from LevelSweep.prepare), for a state r and mode l:
  *
  *     p = sum_e (va_e + ri vd_e) Xs[col_e]      (mixed group)
- *     q = sum_e vb_e Xs[col_e]                  (band)
+ *     q = sum_e vb_e Xs[col_e]                  (loss band)
  *     z = (rhs + c (mix p + q)) / den           (mix on the leading nD modes)
  *
- * and for a state of the sec(theta) corner (slot >= 0), u = T_P z,
- * y = Kinv u, X = z + c w y, Xs = X + y on the leading nP modes; else
- * X = Xs = z.
+ * Outside the corner X = Xs = z. A state of the sec(theta) corner (slot >= 0)
+ * solves its block K = I - c T_P diag(w) on the leading nP modes:
  *
- * The entry values are fp32 (the sweep is GMRES's preconditioner; halving
- * their bytes halves the memory traffic that bounds it), sums and states fp64.
+ *     u = T_P z,   y = Kinv u (= T_P X),   X = z + c w y,   Xs = X + y.
+ *
+ * The entry values are fp32 (the sweep is the preconditioner; halving their
+ * bytes halves the memory traffic that bounds it), sums and states fp64.
  *
  * Per level two passes on the workers: the sums p, q over (state, chunk of
- * modes; the modes are split only as far as small levels need it to keep
- * 4 items per worker), then z and the corner per state. Every value has one writer
- * and a fixed summation order, so the result does not depend on the threads.
+ * modes; the modes are split only as far as small levels need it to keep 4
+ * items per worker), then z and the corner per state. Every value has one
+ * writer and a fixed summation order, so the result does not depend on the
+ * threads.
  *
  * This code is part of MCEq https://github.com/mceq-project/MCEq licensed
  * under the BSD 3-clause.
@@ -33,7 +40,10 @@
 
 typedef struct
 {
-    int a, n, nch, mch, rows, nk, K, nD, nP;
+    /* the current level: first state a, n states, nch chunks of mch modes
+     * (gather pass), rows states per block (finish pass) */
+    int a, n, nch, mch, rows;
+    int nk, K, nD, nP;
     const int64_t *m_ptr, *b_ptr;
     const int *m_col, *b_col, *slot;
     const float *va, *vd, *vb;
@@ -81,7 +91,39 @@ static void gather_item(int b, void *ctx)
     }
 }
 
-/* z, the corner block and X, Xs of the states of one block. */
+/* The corner block of state r (slot sl): x holds z on entry and X on exit,
+ * xs gets Xs; u, y are (nP, K) scratch. */
+static void corner_solve(const sweep_args *s, int r, int sl, double *x, double *xs,
+                         double *u, double *y)
+{
+    const int nk = s->nk, K = s->K, nP = s->nP;
+    const double *kinv = s->kinv + (size_t)sl * nP * nP;
+    for (int m = 0; m < nP; ++m) /* u = T_P z */
+        for (int k = 0; k < K; ++k)
+        {
+            double v = 0.0;
+            for (int l = 0; l < nk; ++l)
+                v += s->tp[m * nk + l] * x[l * K + k];
+            u[m * K + k] = v;
+        }
+    for (int m = 0; m < nP; ++m) /* y = Kinv u */
+        for (int k = 0; k < K; ++k)
+        {
+            double v = 0.0;
+            for (int j = 0; j < nP; ++j)
+                v += kinv[m * nP + j] * u[j * K + k];
+            y[m * K + k] = v;
+        }
+    for (int l = 0; l < nP; ++l) /* X = z + c w y, Xs = X + y */
+        for (int k = 0; k < K; ++k)
+        {
+            const int j = l * K + k;
+            x[j] += s->c * s->w[(size_t)r * nk + l] * y[j];
+            xs[j] = x[j] + y[j];
+        }
+}
+
+/* z, then the corner block, of the states of one block. */
 static void finish_block(int b, void *ctx)
 {
     const sweep_args *s = (const sweep_args *)ctx;
@@ -93,7 +135,7 @@ static void finish_block(int b, void *ctx)
         const size_t o = (size_t)r * nk * K;
         const double *p = s->P + (size_t)i * nk * K, *q = s->Q + (size_t)i * nk * K;
         double *x = s->X + o, *xs = s->Xs + o;
-        for (int l = 0; l < nk; ++l)
+        for (int l = 0; l < nk; ++l) /* z = (rhs + c (mix p + q)) / den */
             for (int k = 0; k < K; ++k)
             {
                 double pm = p[l * K + k];
@@ -104,36 +146,12 @@ static void finish_block(int b, void *ctx)
                         pm += s->mix[l * nD + j] * p[j * K + k];
                 }
                 const int j = l * K + k;
-                x[j] = (s->rhs[o + j] + s->c * (pm + q[j])) / s->den[(size_t)r * nk + l];
+                x[j] = (s->rhs[o + j] + s->c * (pm + q[j])) /
+                       s->den[(size_t)r * nk + l];
                 xs[j] = x[j];
             }
-        const int sl = s->slot[r];
-        if (sl < 0)
-            continue;
-        const double *ki = s->kinv + (size_t)sl * nP * nP;
-        for (int m = 0; m < nP; ++m)
-            for (int k = 0; k < K; ++k)
-            {
-                double v = 0.0;
-                for (int l = 0; l < nk; ++l)
-                    v += s->tp[m * nk + l] * x[l * K + k];
-                u[m * K + k] = v;
-            }
-        for (int m = 0; m < nP; ++m)
-            for (int k = 0; k < K; ++k)
-            {
-                double v = 0.0;
-                for (int j = 0; j < nP; ++j)
-                    v += ki[m * nP + j] * u[j * K + k];
-                y[m * K + k] = v;
-            }
-        for (int l = 0; l < nP; ++l)
-            for (int k = 0; k < K; ++k)
-            {
-                const int j = l * K + k;
-                x[j] += s->c * s->w[(size_t)r * nk + l] * y[j];
-                xs[j] = x[j] + y[j];
-            }
+        if (s->slot[r] >= 0)
+            corner_solve(s, r, s->slot[r], x, xs, u, y);
     }
 }
 
@@ -150,20 +168,43 @@ MCEQ_EXPORT int imex_sweep_f64(int n_lev, const int *lev, int nk, int K, int nD,
                                const double *rhs, double *X, double *Xs,
                                int nthr)
 {
+    /* 4 work items per worker balance levels of uneven states */
     const int nw = nthr > 1 ? nthr : 1, max_blk = 4 * nw;
     int widest = 1;
     for (int i = 0; i < n_lev; ++i)
         if (lev[i + 1] - lev[i] > widest)
             widest = lev[i + 1] - lev[i];
+    /* p and q of the widest level, then u, y of every finish block */
     const size_t level = (size_t)widest * nk * K;
     double *buf = (double *)malloc(
         sizeof(double) * (2 * level + (size_t)max_blk * 2 * (nP > 0 ? nP : 1) * K));
     if (!buf)
         return -1;
-    sweep_args s = {0,     0,     0,     0,     0,     nk,    K,    nD,  nP,   m_ptr,
-                    b_ptr, m_col, b_col, slot,  va,   vd,  vb,   mix,
-                    tp,    kinv,  den,   w,     rhs,  c,   ri,   X,
-                    Xs,    buf,   buf + level,  buf + 2 * level};
+    sweep_args s = {.nk = nk,
+                    .K = K,
+                    .nD = nD,
+                    .nP = nP,
+                    .m_ptr = m_ptr,
+                    .b_ptr = b_ptr,
+                    .m_col = m_col,
+                    .b_col = b_col,
+                    .slot = slot,
+                    .va = va,
+                    .vd = vd,
+                    .vb = vb,
+                    .mix = mix,
+                    .tp = tp,
+                    .kinv = kinv,
+                    .den = den,
+                    .w = w,
+                    .rhs = rhs,
+                    .c = c,
+                    .ri = ri,
+                    .X = X,
+                    .Xs = Xs,
+                    .P = buf,
+                    .Q = buf + level,
+                    .scratch = buf + 2 * level};
     const int most = (nk + MIN_MODES - 1) / MIN_MODES;
     for (int i = 0; i < n_lev; ++i)
     {

@@ -13,7 +13,7 @@ import numpy as np
 
 from MCEq.misc import info
 from MCEq.operators.compiled import compile_operator, coupled_corner
-from MCEq.solvers.backends import make_backend
+from MCEq.solvers.backends import DerivativeProducts, make_backend
 from MCEq.solvers.backends.host import serial_dense_blas
 
 #: ``log2`` of the largest initial value the fp32 state carries.
@@ -78,48 +78,29 @@ class TangentOperator:
 
         Kept for the next solve with the same operator, dtype and device.
         """
-        import scipy.sparse as sp
-
         key = (np.dtype(dtype), be.xp, getattr(be, "device_id", None))
         bound = self._bound_to
         if bound is not None and bound[0] is be.op and bound[1:] == key:
             return self._bound
-        xp = be.xp
-        perm = be.op.layout.perm
-        diags, offs = [], []
-        for m in self._mats:
-            d = m.diagonal()
-            off = (m - sp.diags(d)).tocsr()
-            off.eliminate_zeros()
-            if perm is not None:
-                d = d[perm]
-                off = off[perm][:, perm].tocsr()
-            diags.append(d)
-            offs.append(off.astype(dtype))
-        n, dim, curvature = self.n, be.op.dim, self.curvature
-        if xp is np:
-            to_sparse, device = sp.csr_matrix, nullcontext()
-        else:
-            import cupyx.scipy.sparse as csp
-
-            to_sparse, device = csp.csr_matrix, xp.cuda.Device(be.device_id)
+        xp, n, curvature = be.xp, self.n, self.curvature
+        device = nullcontext() if xp is np else xp.cuda.Device(be.device_id)
         with device:  # the backend's device, before be.bind selects it
-            D = xp.asarray(np.stack(diags, axis=1).astype(dtype))  # (dim, n)
-            stacked = to_sparse(sp.vstack(offs, format="csr"))  # (n dim, dim)
-            if curvature:
-                block = to_sparse(sp.block_diag(offs, format="csr"))  # (n dim, n dim)
+            G = DerivativeProducts(
+                self._mats, xp, be.op.n_modes, be.op.layout.perm, dtype
+            )
 
         def sources(x, F, part):
-            phi = x[:, 0]
+            # derivative columns: G_k S phi; second derivatives: 2 G_k S psi_k
+            phi, psi = x[:, :1], x[:, 1 : 1 + n]
             if part == "off":
-                F[:, 1 : 1 + n] += (stacked @ phi).reshape(n, dim).T
-                if curvature:
-                    psi = x[:, 1 : 1 + n].T.reshape(n * dim)
-                    F[:, 1 + n : 1 + 2 * n] += 2 * (block @ psi).reshape(n, dim).T
+                for k in range(n):
+                    F[:, 1 + k] += G.off(k, phi)[:, 0]
+                    if curvature:
+                        F[:, 1 + n + k] += 2 * G.off(k, psi[:, k : k + 1])[:, 0]
             else:
-                F[:, 1 : 1 + n] += D * phi[:, None]
+                F[:, 1 : 1 + n] += G.diagonal * phi
                 if curvature:
-                    F[:, 1 + n : 1 + 2 * n] += 2 * D * x[:, 1 : 1 + n]
+                    F[:, 1 + n : 1 + 2 * n] += 2 * G.diagonal * psi
 
         self._bound, self._bound_to = sources, (be.op, *key)
         return sources
@@ -246,15 +227,13 @@ def etd2_driver(
         # Legendre: produced particles moving backward leave the downward
         # flux; the band (energy loss) keeps the direction.
         M_mix = be.asarray(mix.M)
-        mix_out = xp.empty((mix.n_D, mix.N * K), dtype=dtype)
 
         def apply_off(x, F, ri):
             be.apply_off(x, F, ri)
             if tangent is not None:
                 sources(x, F, "off")  # produced particles: mixed like int_off x
             lead = F[: mix.n_D * mix.N].reshape(mix.n_D, mix.N * K)
-            lmm(M_mix, lead, out=mix_out)
-            xp.copyto(lead, mix_out)
+            lmm(M_mix, lead, out=lead)
             be.apply_band(x, F)
             if tangent is not None:
                 sources(x, F, "diag")

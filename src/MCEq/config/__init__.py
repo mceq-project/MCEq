@@ -136,10 +136,10 @@ enable_em = False
 #:                 Windows).
 #:   "mkl_etd2"  — Intel MKL sparse BLAS (needs ``libmkl_rt`` in the
 #:                 environment, e.g. ``pip install mkl``).
-#:   "cuda_etd2" — NVIDIA cuSPARSE-backed ETD2RK (requires cupy and a
+#:   "cuda_etd2" — the ETD2RK stages as CUDA kernels (requires cupy and a
 #:                 CUDA-capable GPU; recommended for large state vectors and
 #:                 many solve() calls).
-#: The v1 names "numpy" and "accelerate" select "cpu_etd2".
+#: "numpy" and "accelerate" also select "cpu_etd2" (docs/porting_to_v2.md).
 _kernel_config_request = "auto"
 
 #: Select CUDA device ID if you have multiple GPUs
@@ -518,7 +518,7 @@ def set_threads(nthreads):
         print(f"BLAS threads limited to {nthreads}")
 
 
-#: Alias of :func:`set_threads`.
+#: :func:`set_threads` under its 1.x name (docs/porting_to_v2.md).
 set_mkl_threads = set_threads
 
 # Only the environment is published at import: the dlopen and the threadpoolctl
