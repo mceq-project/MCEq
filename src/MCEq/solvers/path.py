@@ -1,7 +1,11 @@
 """The non-uniform integration path of the ETD2 step loop and its stiffness caps."""
 
+from math import log
+
 import numpy as np
 import scipy.sparse as sp
+from scipy.integrate import cumulative_trapezoid
+from scipy.interpolate import UnivariateSpline
 
 from MCEq import config
 from MCEq.misc import info
@@ -22,13 +26,13 @@ def etd2_nonuniform_path(
     Step sizes follow ``h_k = min(dX_max, eps / |d ln rho_inv / dX|(X_k))``
     with a ``max(.., dX_min)`` floor. ``rho_inv`` for the kernel is the
     integral mean of ``density_model.r_X2rho`` over each step, estimated from
-    a cumulative trapezoid integral on a hybrid log/linear sample grid;
-    ``scipy.integrate.quad`` is used per step only when ``ri`` does not accept
-    array input. The step mean, not a point sample, is needed at the first
-    step, which crosses the spline-saturation cap.
+    a cumulative trapezoid integral on a hybrid log/linear sample grid. The
+    step mean, not a point sample, is needed at the first step, which crosses
+    the spline-saturation cap.
 
     Args:
-      density_model: object with ``r_X2rho(X)`` and ``max_X``.
+      density_model: object with an array-valued ``r_X2rho(X)`` and
+        ``max_X``; its ``r_X2rho_scalar()``, if present, serves the step loop.
       X_start (float | None): starting depth in g/cm^2; ``None`` →
         ``config.X_start``.
       eps (float | None): within-step ``rho_inv`` variation tolerance;
@@ -72,6 +76,9 @@ def etd2_nonuniform_path(
         raise ValueError("ETD2 dX_min must not exceed dX_max")
 
     ri = density_model.r_X2rho
+    # a scalar form for the step loop, where the spline call overhead dominates
+    ri_scalar = getattr(density_model, "r_X2rho_scalar", None)
+    ri_scalar = ri_scalar() if ri_scalar is not None else ri
     max_X = density_model.max_X
     n_int = int(np.size(int_grid)) if int_grid is not None else 0
 
@@ -87,7 +94,9 @@ def etd2_nonuniform_path(
     X = float(X_start)
     step = 0
     while X < max_X:
-        rate = abs(np.log(float(ri(X + fd_span))) - np.log(float(ri(X)))) / fd_span
+        rate = (
+            abs(log(float(ri_scalar(X + fd_span))) - log(float(ri_scalar(X)))) / fd_span
+        )
         h = min(dX_max, eps / rate) if rate > 0 else dX_max
         h = max(h, dX_min)
         h = min(h, max_X - X)
@@ -106,63 +115,31 @@ def etd2_nonuniform_path(
     dXs = np.asarray(dXs, dtype=np.float64)
     rho_inv = np.empty(len(dXs), dtype=np.float64)
 
-    # Per-step integral means of ``r_X2rho`` from a cubic spline of the
-    # cumulative trapezoid integral on a hybrid log/linear sample: the log part
-    # resolves the saturation spike of 1/rho near X = 0, and the cumulative is
-    # monotone where a direct fit of r_X2rho would overshoot. Falls back to
-    # ``quad`` if ``ri`` rejects array input.
-    use_cum = False
-    cum_spline = None
-    if len(dXs) > 0:
-        try:
-            from scipy.integrate import cumulative_trapezoid
-            from scipy.interpolate import UnivariateSpline
-
-            X_min = float(Xs[0])
-            X_max = float(Xs[-1] + dXs[-1])
-            # Cap at the model's max depth (numerical drift on the last step).
-            X_max = min(X_max, float(max_X))
-            if X_max > X_min:
-                # Log sample over the whole domain (1/rho varies over decades
-                # at high altitude, also on near-horizontal paths) plus a
-                # linear sample for the bulk.
-                X_log_lo = max(1e-7, X_min if X_min > 0 else 1e-7)
-                if X_max > X_log_lo:
-                    X_top = np.geomspace(X_log_lo, X_max, 6001)
-                else:
-                    X_top = np.empty(0)
-                X_bulk = np.linspace(max(X_log_lo, X_min), X_max, 4001)
-                sample_X = np.unique(np.r_[X_min, X_top, X_bulk])
-                sample_X.sort()
-                sample_ri = np.asarray(ri(sample_X), dtype=np.float64)
-                if (
-                    sample_ri.shape == sample_X.shape
-                    and np.all(np.isfinite(sample_ri))
-                    and np.all(sample_ri > 0.0)
-                ):
-                    cum = cumulative_trapezoid(sample_ri, sample_X, initial=0.0)
-                    cum_spline = UnivariateSpline(sample_X, cum, k=3, s=0.0)
-                    use_cum = True
-        except Exception:
-            use_cum = False
-
-    if not use_cum:
-        from scipy.integrate import quad
-
-    for i in range(len(dXs)):
-        # A zero-length step occurs when ``int_grid`` requests a snapshot
-        # at X_start: the truncation drives the first dX to 0 and the kernel
-        # records the initial state. Point-sample ri there to avoid /0.
-        if dXs[i] == 0.0:
-            rho_inv[i] = float(ri(Xs[i]))
-        elif use_cum:
-            a = Xs[i]
-            b = a + dXs[i]
-            rho_inv[i] = float(cum_spline(b) - cum_spline(a)) / dXs[i]
-        else:
-            rho_inv[i] = (
-                quad(ri, Xs[i], Xs[i] + dXs[i], limit=50, epsrel=1e-6)[0] / dXs[i]
-            )
+    # A zero-length step occurs when ``int_grid`` requests a snapshot at
+    # X_start: the truncation drives the first dX to 0 and the kernel records
+    # the initial state. Point-sample ri there to avoid /0.
+    zero = dXs == 0.0
+    if zero.any():
+        rho_inv[zero] = ri(Xs[zero])
+    nz = ~zero
+    if nz.any():
+        # Per-step means from a cubic spline of the cumulative trapezoid
+        # integral on a hybrid log/linear sample: the log part resolves the
+        # saturation spike of 1/rho near X = 0, and the cumulative is monotone
+        # where a direct fit of r_X2rho would overshoot.
+        X_min = float(Xs[0])
+        # Cap at the model's max depth (numerical drift on the last step).
+        X_max = min(float(Xs[-1] + dXs[-1]), float(max_X))
+        X_lo = max(1e-7, X_min)
+        sample_X = np.unique(
+            np.r_[
+                X_min, np.geomspace(X_lo, X_max, 6001), np.linspace(X_lo, X_max, 4001)
+            ]
+        )
+        cum = cumulative_trapezoid(ri(sample_X), sample_X, initial=0.0)
+        cum_spline = UnivariateSpline(sample_X, cum, k=3, s=0.0)
+        a = Xs[nz]
+        rho_inv[nz] = (cum_spline(a + dXs[nz]) - cum_spline(a)) / dXs[nz]
     return len(dXs), dXs, rho_inv, grid_idcs
 
 

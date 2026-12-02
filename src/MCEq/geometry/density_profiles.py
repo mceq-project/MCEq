@@ -2,12 +2,13 @@
 
 import warnings
 from abc import ABCMeta, abstractmethod
+from bisect import bisect_right
 from os.path import join
 from time import time
 
 import numpy as np
 from scipy.integrate import cumulative_trapezoid
-from scipy.interpolate import UnivariateSpline
+from scipy.interpolate import PPoly, UnivariateSpline
 
 from MCEq import config
 from MCEq.geometry.atmosphere_parameters import (
@@ -229,6 +230,31 @@ class EarthsAtmosphere(metaclass=ABCMeta):
         """Inverse density :math:`1/\\rho` in cm**3/g at the slant depth ``X`` in g/cm**2."""
         return 1.0 / self.s_X2rho(X)
 
+    def r_X2rho_scalar(self):
+        """:meth:`r_X2rho` for one float as a plain-Python function, for
+        scalar loops: the polynomial pieces of :attr:`s_X2rho`, equal to the
+        spline to rounding for ``X >= 0``."""
+        spline = self.s_X2rho
+        cached = getattr(self, "_r_X2rho_scalar", None)
+        if cached is not None and cached[0] is spline:
+            return cached[1]
+        t, c, k = spline._eval_args
+        pp = PPoly.from_spline((t, c, k))
+        xs, cs = pp.x.tolist(), pp.c.T.tolist()
+        lo, hi = k, len(xs) - k - 2
+
+        def r_X2rho(X):
+            i = bisect_right(xs, X) - 1
+            i = lo if i < lo else hi if i > hi else i
+            d = X - xs[i]
+            p = 0.0
+            for coef in cs[i]:
+                p = p * d + coef
+            return 1.0 / p
+
+        self._r_X2rho_scalar = (spline, r_X2rho)
+        return r_X2rho
+
     def h2X(self, h):
         """Slant depth in g/cm**2 at the height ``h`` in cm."""
         return np.exp(self.s_h2X(h))
@@ -315,6 +341,10 @@ class CorsikaAtmosphere(EarthsAtmosphere):
     def get_density(self, h_cm):
         """Density in g/cm**3 at the height ``h_cm`` in cm."""
         return self.corsika_acc.corsika_get_density(h_cm, *self._atm_param)
+
+    def _density_profile(self, h_vec):
+        """Density in g/cm**3 at the heights ``h_vec``, in one C call."""
+        return self.corsika_acc.corsika_get_density_vec(h_vec, *self._atm_param)
 
     def get_mass_overburden(self, h_cm):
         """Vertical mass overburden in g/cm**2 at the height ``h_cm`` in cm."""
