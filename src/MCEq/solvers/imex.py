@@ -121,6 +121,13 @@ def _sub_combination(v, V, h, xp):
     _parallel(part, v.size, 1 << 16)
 
 
+def _spmm(xp, a, b, n_k):
+    """``a x + ri b x`` on the backend of ``xp``: the threaded CSR kernel or the CUDA kernel."""
+    if xp is np:
+        return CsrApplyOff(a, b, n_k=n_k)
+    return CudaSpmm(xp, a, b, np.float64, n_k=n_k)
+
+
 class ImexOperator:
     """The cascade operator, split into its implicit and explicit parts.
 
@@ -161,17 +168,11 @@ class ImexOperator:
         self.dec_off = _offdiagonal(dec_m, N, "dec_m")
         self.band_off = _offdiagonal(band, N, "band")
 
-        def spmm(a, b):
-            """``a x + ri b x`` on the backend: the threaded CSR kernel or the CUDA kernel."""
-            if xp is np:
-                return CsrApplyOff(a, b, n_k=n_k)
-            return CudaSpmm(xp, a, b, np.float64, n_k=n_k)
-
         empty = sp.csr_matrix(int_m.shape)
         self._products = {
-            "implicit": spmm(self.int_imp, self.dec_off),
-            "int_exp": spmm(self.int_exp, empty),
-            "band_off": spmm(self.band_off, empty),
+            "implicit": _spmm(xp, self.int_imp, self.dec_off, n_k),
+            "int_exp": _spmm(xp, self.int_exp, empty, n_k),
+            "band_off": _spmm(xp, self.band_off, empty, n_k),
         }
 
         self.mix = None if mix is None else asarray(mix)
@@ -190,7 +191,7 @@ class ImexOperator:
         xs[: self.T_P.shape[0], low] += self.xp.tensordot(self.T_P, x[:, low], axes=1)
         return xs
 
-    def _mixed(self, y):
+    def _mix(self, y):
         """The backward-removal mixing of the leading modes of ``y``, in place."""
         if self.mix is None:
             return y
@@ -218,21 +219,24 @@ class ImexOperator:
         return d.reshape(d.shape + (1,) * (xs.ndim - 2)) * xs
 
     def implicit(self, x, ri):
-        """``F_imp(x)`` at inverse density ``ri``."""
+        """``F_I(x) = J x`` at inverse density ``ri``:
+        ``M (int_imp + ri dec_off) Sx + band_off Sx + (d_int + ri d_dec) Sx``, ``M`` the backward-removal
+        mixing and ``S`` the sec(theta) coupling (:meth:`coupled`)."""
         xs = self.coupled(x)
-        out = self._mixed(self._apply("implicit", xs, ri))
+        out = self._mix(self._apply("implicit", xs, ri))
         self._apply("band_off", xs, out=out)
         out += self._diagonal(self.d_int + ri * self.d_dec, xs)
         return out
 
     def explicit(self, x, ri, sources=None):
-        """``F_exp(x)``: hadronic production (``ri`` unused), plus the :class:`TangentSources` ``sources``."""
+        """``F_E(x) = M int_exp Sx``, the hadronic production (``ri`` unused), plus the :class:`TangentSources`
+        ``sources``."""
         xs = self.coupled(x)
         produced = self._apply("int_exp", xs)
         if sources is None:
-            return self._mixed(produced)
+            return self._mix(produced)
         off, diagonal = sources.terms(xs)
-        return self._mixed(produced + off) + diagonal
+        return self._mix(produced + off) + diagonal
 
     def state_parts(self, *names):
         """The parts ``names`` on one state-level pattern with per-mode values.
@@ -294,7 +298,8 @@ class TangentSources:
 
 
 class LevelSweep:
-    """Exact solve of the lower part of ``I - c J`` (``J`` the implicit part): the GMRES preconditioner.
+    """Exact solve of the lower part of ``I - c J`` (``J`` the implicit part): the GMRES preconditioner
+    (:ref:`imex-sweep`).
 
     The transfer graph of the implicit part (column feeds row) is cut into strongly connected components, taken in
     topological order, with the states inside a component in descending total energy. The entries inside a
@@ -337,15 +342,15 @@ class LevelSweep:
             indptr = np.searchsorted(r, np.arange(N + 1))
             return (indptr, c, *(asarray(v[idx]) for v in values))
 
-        # the mixed group (EM/lepton transfers + decays) and the band, which keeps the direction
-        self._mixed = lower(rows, cols, va, vd)
-        self._band = lower(b_rows, b_cols, vb)
+        # p: entries (va + ri vd) of the mixed group (EM/lepton transfers + decays), which go through the
+        # backward-removal mixing; q: the loss band, which keeps the direction
+        self._group_p = lower(rows, cols, va, vd)
+        self._group_q = lower(b_rows, b_cols, vb)
         self.corner = None
         if op.T_P is not None:
             low = np.zeros(N, dtype=bool)
             low[op.low] = True
-            in_corner = low[self.perm]
-            self.corner = np.flatnonzero(in_corner)
+            self.corner = np.flatnonzero(low[self.perm])
         if self.xp is np:
             self._kernel = HostLevelKernel(self)
         else:
@@ -381,18 +386,21 @@ class LevelSweep:
         return perm, list(zip(bounds[:-1].tolist(), bounds[1:].tolist()))
 
     def prepare(self, c, ri):
-        """Set the step: ``c = gamma h`` and inverse density ``ri``."""
+        """Set the step: ``c = gamma h`` and inverse density ``ri`` (:ref:`imex-sweep`)."""
         xp, op = self.xp, self.op
-        d = (op.d_int + ri * op.d_dec).T[xp.asarray(self.perm)]  # (N, n_k), level order
+        d = (op.d_int + ri * op.d_dec).T[
+            xp.asarray(self.perm)
+        ]  # d_int + ri d_dec, (N, n_k) in level order
         den = 1.0 - c * d
         w = d / den
         kinv = None
         if self.corner is not None:
             n_P = op.T_P.shape[0]
             wc = w[xp.asarray(self.corner), :n_P]
-            K = xp.eye(n_P)[None] - c * op.T_P[None, :, :n_P] * wc[:, None, :]
-            # preconditioner only: the kernel's precision
-            kinv = _inverse(K.astype(self._kernel.dtype), xp)
+            # corner block K = I - c T_P diag(w) on the leading n_P modes, inverted in the kernel's precision
+            # (it serves the preconditioner only)
+            corner_K = xp.eye(n_P)[None] - c * op.T_P[None, :, :n_P] * wc[:, None, :]
+            kinv = _inverse(corner_K.astype(self._kernel.dtype), xp)
         self._kernel.set_step((c, ri, den, w, kinv))
 
     def solve(self, rhs):
@@ -455,8 +463,8 @@ def gmres(
 
 
 class ImexStepper:
-    """ARS(2,2,2) steps of ``dPhi/dX = F_imp + F_exp`` (:class:`ImexOperator`) with GMRES / :class:`LevelSweep`
-    stage solves.
+    """ARS(2,2,2) steps of ``dPhi/dX = F_I + F_E`` (:class:`ImexOperator`, :ref:`solver-math` "IMEX step") with
+    GMRES / :class:`LevelSweep` stage solves.
 
     Args:
       op: an :class:`ImexOperator`.
@@ -503,14 +511,14 @@ class ImexStepper:
         """Advance the mode-major state ``phi`` by ``h`` at inverse density ``ri``."""
         c = GAMMA * h
         self.sweep.prepare(c, ri)
-        explicit_1 = self.op.explicit(phi, ri, self.tangent)
-        stage_2 = self._solve(phi + c * explicit_1, c, ri, x0=phi)
-        explicit_2 = self.op.explicit(stage_2, ri, self.tangent)
-        implicit_2 = self.op.implicit(stage_2, ri)
-        rhs_3 = phi + h * (
-            DELTA * explicit_1 + (1.0 - DELTA) * explicit_2 + (1.0 - GAMMA) * implicit_2
-        )
-        return self._solve(rhs_3, c, ri, x0=stage_2)
+        # (I - c J) Y = phi + c F_E(phi)
+        F_E0 = self.op.explicit(phi, ri, self.tangent)
+        Y = self._solve(phi + c * F_E0, c, ri, x0=phi)
+        # (I - c J) phi_next = phi + h [delta F_E(phi) + (1 - delta) F_E(Y) + (1 - gamma) J Y]
+        F_EY = self.op.explicit(Y, ri, self.tangent)
+        JY = self.op.implicit(Y, ri)
+        rhs = phi + h * (DELTA * F_E0 + (1.0 - DELTA) * F_EY + (1.0 - GAMMA) * JY)
+        return self._solve(rhs, c, ri, x0=Y)
 
 
 def _device_context(stepper):

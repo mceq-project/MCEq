@@ -98,8 +98,8 @@ def secant_coupling(sec_ops, schur=False):
     return SimpleNamespace(V=V, Vi=Vi, lam=lam, W=np.ascontiguousarray(W))
 
 
-#: Largest growth of a shared mode pattern over the fullest block
-#: (:func:`mode_pattern`), above which a backend keeps the full CSR.
+#: Largest fraction by which a shared mode pattern may exceed the fullest
+#: block (:func:`mode_pattern`); above it a backend keeps the full CSR.
 PATTERN_SLACK = 0.05
 
 
@@ -111,9 +111,9 @@ def mode_pattern(mats, n_k, slack=None):
     Returns ``(indptr, indices, values)``: the union of the entries of all
     matrices and blocks, sorted by row and column (int64, int32), and the
     values ``(len(mats), n_k, nnz)`` (fp64), zero where a block lacks an
-    entry. With ``slack``, None if an entry couples two modes or the union
-    exceeds the fullest block by more than ``slack``; without, an entry
-    coupling two modes raises.
+    entry. With ``slack``: None if an entry couples two modes or the union
+    outgrows the fullest block by that fraction; without, such an entry
+    raises.
     """
     dim = mats[0].shape[0]
     N = dim // n_k
@@ -147,14 +147,14 @@ def mode_pattern(mats, n_k, slack=None):
         return None
     # positions + 1 of the union entries; the elementwise product with a
     # block keeps exactly the block's entries, in the same order
-    where = sp.csr_matrix(
+    position_plus_one = sp.csr_matrix(
         (np.arange(1, union.nnz + 1, dtype=np.float64), union.indices, union.indptr),
         shape=(N, N),
     )
     values = np.zeros((len(mats), n_k, union.nnz))
     for i, part in enumerate(blocks):
         for k, b in enumerate(part):
-            pos = where.multiply(abs(b).sign()).tocsr()
+            pos = position_plus_one.multiply(abs(b).sign()).tocsr()
             pos.sum_duplicates()
             values[i, k, pos.data.astype(np.int64) - 1] = b.data
     return (
@@ -220,6 +220,7 @@ class CompiledOperator:
     def n_modes(self):
         """Angular mode blocks of the state, 1 on 1D runs; the off-diagonals
         are block diagonal over them."""
+        # the secant layout carries n_k; a Legendre mode_mix has dim = n_k N
         if self.layout.n_k > 1:
             return self.layout.n_k
         if self.mode_mix is not None:

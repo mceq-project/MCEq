@@ -249,8 +249,9 @@ class _DeviceCsr:
 
 
 class CudaSpmm:
-    """``out = acc out + int_off x + ri dec_off x`` on the device with the
-    SpMM kernel: the counterpart of
+    """``out = acc out + int_off x + ri dec_off x``, the off-diagonal product
+    ``F = N x`` of the ETD2 step (:ref:`solver-math`, stages 2 and 4), on the
+    device with the SpMM kernel: the counterpart of
     :class:`MCEq.solvers.backends.host.CsrApplyOff`, with the same shared
     mode pattern when the matrices are ``n_k`` diagonal blocks of (nearly)
     one pattern. Values in ``value_dtype``, state in ``dtype``."""
@@ -271,8 +272,8 @@ class CudaSpmm:
         self.K = None
         self._ri = cp.zeros((), dtype=self.dtype)  # filled on the device, no upload
 
-    def bind(self, dim, K):
-        """Compile the kernel for ``K`` columns and set its launch."""
+    def bind(self, dim, K, nsteps=0):
+        """Compile the kernel for ``(dim, K)`` buffers and set its launch."""
         N = dim // self.n_blk
         A, B = self.A, self.B
         self._fn, lanes = _spmm_kernel(

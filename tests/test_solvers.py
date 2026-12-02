@@ -151,7 +151,7 @@ def test_phi_factors_accuracy():
     that moved for no stated reason.
 
     Bounds are the measured worst over ``1e-8 <= |z| <= 1`` on this grid, both
-    signs; see :data:`MCEq.solvers.numerics._PHI1_SMALL` for where they come
+    signs; see :data:`MCEq.solvers.numerics.PHI1_SMALL` for where they come
     from. The grid is fixed because the worst error is a spike a few points
     wide: a coarser sampling reads a smaller number.
 
@@ -192,10 +192,10 @@ def test_phi_factors_accuracy():
         [
             z,
             [
-                numerics._PHI1_SMALL,
-                -numerics._PHI1_SMALL,
-                numerics._PHI2_SMALL,
-                -numerics._PHI2_SMALL,
+                numerics.PHI1_SMALL,
+                -numerics.PHI1_SMALL,
+                numerics.PHI2_SMALL,
+                -numerics.PHI2_SMALL,
             ],
         ]
     )

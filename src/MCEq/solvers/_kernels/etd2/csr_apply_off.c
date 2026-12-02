@@ -1,21 +1,25 @@
-/* The off-diagonal product of the ETD2 step on the row-major (dim, K) state:
+/* The off-diagonal product F = N x of the ETD2 step (docs/solver_math.rst,
+ * stages 2 and 4) on the row-major (dim, K) state:
  *
  *     out[i, k] = acc out[i, k] + sum_j A[i, j] x[j, k]
  *                               + ri[k] sum_j B[i, j] x[j, k]
  *
- * with acc 0 or 1. A and B are block diagonal over n_k angular modes of N
- * states (dim = n_k N; n_k = 1 on 1D runs) with one CSR pattern per matrix
- * for all blocks (int64 row pointers, int32 column indices over the N
- * states) and the values of mode l at ax + l a_stride: the indices are read
- * once for all modes. Both matrices are read in one pass over the rows, so
- * the decay part needs no buffer.
+ * with A = int_off, B = dec_off and acc 0 or 1; (ap, ai, ax) and (bp, bi, bx)
+ * are their CSR triples. A and B are block diagonal over n_k angular modes of
+ * n_state states (dim = n_k n_state; n_k = 1 on 1D runs) with one CSR pattern
+ * per matrix for all blocks (int64 row pointers, int32 column indices over the
+ * n_state states) and the values of mode l at ax + l a_stride: the indices
+ * are read once for all modes. Both matrices are read in one pass over the
+ * rows, so the decay part needs no buffer.
+ *
  * The columns are processed in chunks of 8, 4, 2 and 1 with the accumulators
  * in registers, U nonzeros at a time into separate partial sums so that each
  * row has about four independent FMA chains. The work items are (group of
  * modes, block `blk` of states) on `nthr` workers (blocks.h): a group spans
  * as many modes as keep their slices of x within GROUP_BYTES (L2), so the
  * gathers stay in cache while the indices of a block serve every mode of
- * the group.
+ * the group. One macro template over the state type T (f64, f32) and the
+ * column width W, instantiated at the bottom.
  *
  * This code is part of MCEq https://github.com/mceq-project/MCEq licensed
  * under the BSD 3-clause.
@@ -26,7 +30,7 @@
 
 #include "blocks.h"
 
-/* Bytes of x that one group of modes may span. */
+/* L2 budget: bytes of x that one group of modes may span. */
 #define GROUP_BYTES (256 * 1024)
 
 #define CHUNK(SUF, T, W, U)                                                       \
@@ -86,7 +90,8 @@
         }                                                                          \
     }
 
-/* K = 1: four partial sums per row break the dependency chain of the FMAs. */
+/* K = 1: scalar accumulators and ri read once, four partial sums per row to
+ * break the FMA dependency chain; measured faster than chunk1 at K = 1. */
 #define SINGLE(SUF, T)                                                            \
     static void single_##SUF(int r0, int r1, const int64_t *ap,                    \
                              const int32_t *ai, const T *ax, const int64_t *bp,    \
@@ -120,6 +125,9 @@
         }                                                                          \
     }
 
+/* The arguments of every column chunk in rows_##SUF. */
+#define CHUNK_ARGS r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out
+
 #define APPLY_OFF(SUF, T, U8, U4)                                                 \
     CHUNK(SUF, T, 8, U8)                                                           \
     CHUNK(SUF, T, 4, U4)                                                           \
@@ -134,30 +142,30 @@
     {                                                                              \
         if (K == 1)                                                                \
         {                                                                          \
-            single_##SUF(r0, r1, ap, ai, ax, bp, bi, bx, ri[0], acc, x, out);           \
+            single_##SUF(r0, r1, ap, ai, ax, bp, bi, bx, ri[0], acc, x, out);      \
             return;                                                                \
         }                                                                          \
         int c = 0;                                                                 \
         for (; c + 8 <= K; c += 8)                                                 \
-            chunk8_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out); \
+            chunk8_##SUF(CHUNK_ARGS);                                              \
         if (c + 4 <= K)                                                            \
         {                                                                          \
-            chunk4_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out); \
+            chunk4_##SUF(CHUNK_ARGS);                                              \
             c += 4;                                                                \
         }                                                                          \
         if (c + 2 <= K)                                                            \
         {                                                                          \
-            chunk2_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out); \
+            chunk2_##SUF(CHUNK_ARGS);                                              \
             c += 2;                                                                \
         }                                                                          \
         if (c < K)                                                                 \
-            chunk1_##SUF(r0, r1, K, c, ap, ai, ax, bp, bi, bx, ri, ri_step, acc, x, out); \
+            chunk1_##SUF(CHUNK_ARGS);                                              \
     }                                                                              \
                                                                                    \
     typedef struct                                                                 \
     {                                                                              \
         const int *blk;                                                            \
-        int nblk, K, ri_step, acc, n_k, N, G;                                      \
+        int nblk, K, ri_step, acc, n_k, n_state, G;                                \
         int64_t a_stride, b_stride;                                                \
         const int64_t *ap, *bp;                                                    \
         const int32_t *ai, *bi;                                                    \
@@ -173,7 +181,7 @@
         b %= a->nblk;                                                              \
         for (int l = l0; l < l1; ++l)                                              \
         {                                                                          \
-            const size_t m = (size_t)l * a->N * a->K;                              \
+            const size_t m = (size_t)l * a->n_state * a->K;                        \
             rows_##SUF(a->blk[b], a->blk[b + 1], a->K, a->ap, a->ai,               \
                        a->ax + l * a->a_stride, a->bp, a->bi,                      \
                        a->bx + l * a->b_stride, a->ri, a->ri_step, a->acc,         \
@@ -182,15 +190,15 @@
     }                                                                              \
                                                                                    \
     MCEQ_EXPORT int csr_apply_off_##SUF(                                           \
-        int nblk, const int *blk, int K, int n_k, int N, const int64_t *ap,        \
+        int nblk, const int *blk, int K, int n_k, int n_state, const int64_t *ap,  \
         const int32_t *ai, const T *ax, int64_t a_stride, const int64_t *bp,       \
         const int32_t *bi, const T *bx, int64_t b_stride, const T *ri,             \
         int ri_step, int acc, const T *x, T *out, int nthr)                        \
     {                                                                              \
-        const size_t slice = (size_t)N * K * sizeof(T);                            \
+        const size_t slice = (size_t)n_state * K * sizeof(T);                      \
         int G = slice < GROUP_BYTES ? (int)(GROUP_BYTES / slice) : 1;              \
         G = G < n_k ? G : n_k;                                                     \
-        args_##SUF a = {blk, nblk, K,  ri_step, acc, n_k, N,  G,  a_stride,        \
+        args_##SUF a = {blk, nblk, K, ri_step, acc, n_k, n_state, G, a_stride,     \
                         b_stride, ap, bp, ai, bi, ax, bx, ri, x, out};             \
         for_blocks(nblk * ((n_k + G - 1) / G), nthr, block_##SUF, &a);             \
         return 0;                                                                  \

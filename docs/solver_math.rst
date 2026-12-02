@@ -400,10 +400,37 @@ Both systems are solved by GMRES to a relative residual of 1e-8,
 preconditioned by :class:`~MCEq.solvers.imex.LevelSweep`: a forward
 substitution over the transfer graph of :math:`J` that drops the few entries
 pointing up in energy, with dense :math:`n_P \times n_P` blocks for the
-sec(θ) coupling in 2D. The code runs on numpy, or on CUDA with
-``kernel_config`` CUDA, where the sweep is a CUDA graph of per-level kernels
-in fp32 (:mod:`MCEq.solvers.backends.imex_cuda`); GMRES keeps the fp64
-residual.
+sec(θ) coupling in 2D (`Preconditioner`_).
+
+.. _imex-sweep:
+
+**Preconditioner.** One forward sweep of the lower part of
+:math:`(I - cJ)X = b`, :math:`c = \gamma h`, level by level. With
+:math:`d = d_\text{int} + \rho^{-1} d_\text{dec}` the diagonal of a state
+and mode, :math:`X_s = SX` the sec(θ)-coupled solution the later levels
+read, and :math:`p`, :math:`q` the sums over the entries from earlier levels
+of the mixed group (EM/lepton transfers and decays,
+:math:`a + \rho^{-1} b`) and of the loss band:
+
+.. math::
+
+   \text{den} = 1 - c\,d, \qquad w = d/\text{den}, \qquad
+   z = \big(b + c\,(M p + q)\big)/\text{den},
+
+with :math:`M` the backward-removal mixing of the leading modes. Outside the
+sec(θ) corner :math:`X = X_s = z`. A corner state solves its
+:math:`n_P \times n_P` block,
+
+.. math::
+
+   K = I - c\,T_P\,\mathrm{diag}(w), \qquad y = K^{-1} T_P z = T_P X,
+   \qquad X = z + c\,w\,y, \qquad X_s = X + y
+
+on the leading :math:`n_P` modes (:math:`T_P` restricted to its leading
+:math:`n_P` columns in :math:`K`). The sweep runs in a compiled kernel on the
+host (:mod:`MCEq.solvers.backends.imex_host`) and as a CUDA graph of
+per-level kernels (:mod:`MCEq.solvers.backends.imex_cuda`), both with fp32
+entry values; GMRES keeps the fp64 residual.
 
 **Tangent columns.** In :meth:`~MCEq.core.MCEqRun.solve_batch` the sources
 :math:`G_k S\Phi` of the derivative columns enter the explicit part.

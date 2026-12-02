@@ -77,10 +77,13 @@ _BLOCK_NNZ = 16384
 
 
 class CsrApplyOff:
-    """``out = int_off x + ri dec_off x`` in one pass of the ``csr_apply_off``
-    kernel over the C-contiguous ``(dim, K)`` buffers of the driver, on
-    ``config.threads`` workers; with ``accumulate`` the result is added
-    to ``out``. The operators are cast to ``dtype`` once."""
+    """``F = int_off x + ri dec_off x``, the off-diagonal product of the ETD2
+    step (:ref:`solver-math`, stages 2 and 4), in one pass of the
+    ``csr_apply_off`` kernel over the C-contiguous ``(dim, K)`` buffers of the
+    driver, on ``config.threads`` workers; with ``accumulate`` the result is
+    added to ``out``. The operators are cast to ``dtype`` once; on ``n_k``
+    angular modes of (nearly) one pattern the pattern is stored once
+    (:func:`~MCEq.operators.compiled.mode_pattern`)."""
 
     name = "cpu"
 
@@ -93,33 +96,36 @@ class CsrApplyOff:
         if None in patterns:
             n_k = 1
             patterns = [mode_pattern([m], 1) for m in (int_off, dec_off)]
-        self.n_k, self.N = n_k, int_off.shape[0] // n_k
-        csr = [
+        self.n_k, self.n_state = n_k, int_off.shape[0] // n_k
+        # (indptr, indices, values) of A and B; keeps the arrays behind the
+        # pointers in _mats alive
+        self._csr = [
             (ptr, ind, np.ascontiguousarray(val, dtype=self.dtype))
             for ptr, ind, (val,) in patterns
         ]
-        self._csr = csr
-        # blocks of states of about _BLOCK_NNZ nonzeros over all modes,
-        # balanced by nonzeros + rows
-        N = self.N
-        work = (csr[0][0] + csr[1][0] + np.arange(N + 1)) * n_k
-        nblk = int(min(N, max(256, work[-1] // _BLOCK_NNZ)))
+        # blocks of states with about _BLOCK_NNZ weighted entries (nonzeros of
+        # A and B plus one per row, over all modes), at least 256 blocks
+        n = self.n_state
+        work = (self._csr[0][0] + self._csr[1][0] + np.arange(n + 1)) * n_k
+        nblk = int(min(n, max(256, work[-1] // _BLOCK_NNZ)))
         blk = np.searchsorted(work, np.linspace(0, work[-1], nblk + 1))
-        blk[0], blk[-1] = 0, N
+        blk[0], blk[-1] = 0, n
         self._blk = np.unique(blk).astype(np.intc)
         self._mats = [self._blk.size - 1, self._blk.ctypes.data_as(POINTER(c_int))]
-        for ptr, ind, val in csr:
+        for ptr, ind, val in self._csr:
             self._mats += [
                 ptr.ctypes.data_as(POINTER(c_longlong)),
                 ind.ctypes.data_as(POINTER(c_int)),
                 val.ctypes.data_as(self._ct),
                 val.shape[1],
             ]
+        self.K = None
         self._ptrs = {}
 
-    def bind(self, dim, K, nsteps):
+    def bind(self, dim, K, nsteps=0):
+        """Prepare for ``(dim, K)`` buffers."""
         self.K = K
-        self.threads = max(1, int(config.threads))
+        self._threads = max(1, int(config.threads))
         self._ptrs = {}
         self._ri = np.zeros(K, dtype=self.dtype)
         self._ri_p = self._ri.ctypes.data_as(self._ct)
@@ -134,6 +140,8 @@ class CsrApplyOff:
         return entry[1]
 
     def __call__(self, x, out, ri, accumulate=False):
+        """``out = acc out + int_off x + ri dec_off x`` on driver buffers;
+        ``ri`` a scalar or ``(K,)``."""
         self._run(self._ptr(x), self._ptr(out), ri, accumulate)
 
     def product(self, x, ri=0.0, out=None):
@@ -141,8 +149,8 @@ class CsrApplyOff:
         ``ri``) as a new array, or added to the C-contiguous ``out``; the
         pointers are not memoized."""
         x = np.ascontiguousarray(x, dtype=self.dtype)
-        if getattr(self, "K", None) != x.shape[1]:
-            self.bind(x.shape[0], x.shape[1], 0)
+        if self.K != x.shape[1]:
+            self.bind(*x.shape)
         acc = out is not None
         if not acc:
             out = np.empty_like(x)
@@ -152,6 +160,7 @@ class CsrApplyOff:
         return out
 
     def _run(self, x_p, out_p, ri, accumulate):
+        """Launch the kernel on the pointers ``x_p``, ``out_p``."""
         per_lane = np.ndim(ri) > 0
         if per_lane:
             np.copyto(self._ri, ri)
@@ -163,14 +172,14 @@ class CsrApplyOff:
             blk,
             self.K,
             self.n_k,
-            self.N,
+            self.n_state,
             *mats,
             self._ri_p,
             int(per_lane),
             int(accumulate),
             x_p,
             out_p,
-            self.threads,
+            self._threads,
         )
 
     def close(self):
@@ -353,19 +362,25 @@ class HostBackend:
     def _diagonal_factors(self, h, ri, b):
         """:func:`~MCEq.solvers.numerics.diagonal_factors` of the operator's
         diagonals into the buffers ``b``, in the C stage."""
-        arrays = (self.d_int, self.d_dec, b["eD"], b["phi1"], b["phi2"])
-        if not all(a.flags.c_contiguous for a in arrays):
-            diagonal_factors(h, ri, self.d_int, self.d_dec, b)
-            return
-        lane = self._lane
+        lane = self._lane  # lane rows (h, ri), (2, K)
         lane[0], lane[1] = h, ri
+        h_p, ri_p, d_int, d_dec, eD, hphi1, hphi2 = self._ptrs(
+            (*self._lane_rows, self.d_int, self.d_dec, b["eD"], b["phi1"], b["phi2"]),
+            POINTER(c_double),
+        )
         _kernels().etd2_diag_factors(
             b["eD"].shape[0],
             lane.shape[1],
             int(self.d_int.ndim == 2),
-            numerics._PHI1_SMALL,
-            numerics._PHI2_SMALL,
-            *self._ptrs((*self._lane_rows, *arrays), POINTER(c_double)),
+            numerics.PHI1_SMALL,
+            numerics.PHI2_SMALL,
+            h_p,
+            ri_p,
+            d_int,
+            d_dec,
+            eD,
+            hphi1,
+            hphi2,
             self._threads,
         )
 
@@ -386,7 +401,7 @@ class HostBackend:
         return out
 
     def predictor(self, eD, x, hphi1, F, out):
-        """``a = eD x + hphi1 F``."""
+        """``a = eD x + hphi1 F`` (:ref:`solver-math`, stage 3)."""
         self._predict(
             self._dim,
             self._K,
@@ -395,7 +410,7 @@ class HostBackend:
         )
 
     def corrector(self, a, F_a, F, hphi2, out):
-        """``x = a + hphi2 (F_a - F)``."""
+        """``x = a + hphi2 (F_a - F)`` (:ref:`solver-math`, stage 5)."""
         self._correct(
             self._dim,
             self._K,
