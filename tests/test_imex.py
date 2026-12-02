@@ -97,6 +97,7 @@ def test_split_explicit_is_hadronic(n_k):
 
 @pytest.mark.parametrize("n_k", [1, 3])
 def test_sweep_is_exact_without_cycles(n_k):
+    """Without cycles the sweep solves the stage system, to the fp32 rounding of its entry values."""
     op, e_tot = _cascade(n_k, cycle=False)
     stepper = ImexStepper(op, e_tot)
     c, ri = GAMMA * 2.0, 0.1
@@ -104,7 +105,7 @@ def test_sweep_is_exact_without_cycles(n_k):
     system = np.eye(op.n_k * op.N) - c * _dense(lambda x: op.implicit(x, ri), op)
     b = np.random.default_rng(0).random((op.n_k, op.N))
     exact = np.linalg.solve(system, b.ravel())
-    np.testing.assert_allclose(stepper.sweep.solve(b).ravel(), exact, rtol=1e-12)
+    np.testing.assert_allclose(stepper.sweep.solve(b).ravel(), exact, rtol=1e-6)
 
 
 @pytest.mark.parametrize("n_k", [1, 3])
@@ -247,7 +248,7 @@ def test_host_sweep_is_thread_independent(monkeypatch, n_k):
 @pytest.mark.skipif(not config.has_cuda, reason="CuPy not available")
 @pytest.mark.parametrize("n_k", [1, 3])
 def test_cuda_kernel_matches_host_sweep(n_k):
-    """The fp64 kernel is the host sweep to round-off; the default fp32 kernel to fp32 precision."""
+    """The CUDA kernel matches the host sweep (fp32 entry values on both) to fp32 precision."""
     import cupy as cp
 
     from MCEq.solvers.backends.imex_cuda import CudaLevelKernel
@@ -265,7 +266,7 @@ def test_cuda_kernel_matches_host_sweep(n_k):
     gpu._kernel = CudaLevelKernel(gpu, np.float64)
     gpu.prepare(GAMMA * 3.0, 0.1)
     np.testing.assert_allclose(
-        cp.asnumpy(gpu.solve(cp.asarray(b))), expected, rtol=1e-12
+        cp.asnumpy(gpu.solve(cp.asarray(b))), expected, rtol=1e-6
     )
 
 

@@ -15,6 +15,7 @@ the driver solves for ``s * phi`` with ``s`` a power of two
 (:func:`MCEq.solvers.etd2._fp32_scale`).
 """
 
+from contextlib import nullcontext
 from ctypes import POINTER, c_double, c_float, c_int, c_longlong
 
 import numpy as np
@@ -25,13 +26,35 @@ from MCEq.operators.compiled import coupled_corner
 from MCEq.solvers import numerics
 from MCEq.solvers.numerics import diagonal_factors, left_matmul, step_buffers
 
-__all__ = ["CsrApplyOff", "CtypesApplyOff", "HostBackend", "cpu_backend", "state_dtype"]
+__all__ = [
+    "CsrApplyOff",
+    "CtypesApplyOff",
+    "HostBackend",
+    "cpu_backend",
+    "serial_dense_blas",
+    "state_dtype",
+]
 
 #: ctypes pointer type per state dtype.
 _C_POINTER = {np.float64: POINTER(c_double), np.float32: POINTER(c_float)}
 
 #: ctypes scalar per state dtype, for the sparse-library pointer arguments.
 _C_SCALAR = {np.dtype(np.float64): c_double, np.dtype(np.float32): c_float}
+
+
+def serial_dense_blas(xp):
+    """Limit OpenBLAS/BLIS to one thread while host kernels (``xp`` numpy)
+    use the thread budget; a null context otherwise.
+
+    Idle BLAS workers spin and take the cores of the kernel workers, and the
+    small dense products numpy sends to OpenBLAS stall.
+    """
+    if xp is not np:
+        return nullcontext()
+    from threadpoolctl import ThreadpoolController
+
+    blas = ThreadpoolController().select(internal_api=["openblas", "blis"])
+    return blas.limit(limits=1)
 
 
 def state_dtype(dtype):
@@ -113,14 +136,19 @@ class CsrApplyOff:
     def __call__(self, x, out, ri, accumulate=False):
         self._run(self._ptr(x), self._ptr(out), ri, accumulate)
 
-    def product(self, x, ri=0.0):
+    def product(self, x, ri=0.0, out=None):
         """``int_off x + ri dec_off x`` of a ``(dim, K)`` array ``x`` (scalar
-        ``ri``) as a new array; the pointers are not memoized."""
+        ``ri``) as a new array, or added to the C-contiguous ``out``; the
+        pointers are not memoized."""
         x = np.ascontiguousarray(x, dtype=self.dtype)
         if getattr(self, "K", None) != x.shape[1]:
             self.bind(x.shape[0], x.shape[1], 0)
-        out = np.empty_like(x)
-        self._run(x.ctypes.data_as(self._ct), out.ctypes.data_as(self._ct), ri, False)
+        acc = out is not None
+        if not acc:
+            out = np.empty_like(x)
+        elif not out.flags.c_contiguous or out.dtype != self.dtype:
+            raise ValueError("CsrApplyOff.product: out must be C-contiguous")
+        self._run(x.ctypes.data_as(self._ct), out.ctypes.data_as(self._ct), ri, acc)
         return out
 
     def _run(self, x_p, out_p, ri, accumulate):

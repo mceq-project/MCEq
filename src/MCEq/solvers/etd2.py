@@ -14,6 +14,7 @@ import numpy as np
 from MCEq.misc import info
 from MCEq.operators.compiled import compile_operator, coupled_corner
 from MCEq.solvers.backends import make_backend
+from MCEq.solvers.backends.host import serial_dense_blas
 
 #: ``log2`` of the largest initial value the fp32 state carries.
 _FP32_PEAK_EXP = 76
@@ -31,21 +32,6 @@ def _fp32_scale(phi, phi0_per_pixel=None):
     if not np.isfinite(peak) or peak == 0.0:
         return 1.0
     return 2.0 ** (_FP32_PEAK_EXP - int(np.ceil(np.log2(peak))))
-
-
-def _serial_dense_blas(be):
-    """Limit OpenBLAS/BLIS to one thread on the host backends, whose sparse
-    product and C stages use the thread budget.
-
-    Their workers otherwise compete with the BLAS workers for the same cores,
-    and the small dense GEMMs numpy sends to OpenBLAS stall.
-    """
-    if be.xp is not np:
-        return nullcontext()
-    from threadpoolctl import ThreadpoolController
-
-    blas = ThreadpoolController().select(internal_api=["openblas", "blis"])
-    return blas.limit(limits=1)
 
 
 class TangentOperator:
@@ -160,7 +146,7 @@ def etd2_driver(
     of the state is carried in the eigenbasis of the mode coupling, rotated
     in once before the loop and back once after it. Formulas and stage
     order: :ref:`solver-math`. On the host backends the loop runs OpenBLAS at
-    one thread (:func:`_serial_dense_blas`).
+    one thread (:func:`~MCEq.solvers.backends.host.serial_dense_blas`).
 
     Args:
       nsteps: number of steps.
@@ -363,7 +349,7 @@ def etd2_driver(
 
     # At extreme zenith the e+- rows can overflow to inf in F_phi / F_a; the
     # warnings are silenced, the lepton spectra are not checked for finiteness.
-    with _serial_dense_blas(be), np.errstate(over="ignore", invalid="ignore"):
+    with serial_dense_blas(be.xp), np.errstate(over="ignore", invalid="ignore"):
         for k in range(nsteps):
             # 1. factors of the full state, corner included
             if col_scale is not None and scl.step_starts[k + 1] > scl.step_starts[k]:

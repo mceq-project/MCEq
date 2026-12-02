@@ -14,6 +14,8 @@ from scipy.sparse.csgraph import connected_components
 
 from MCEq import config
 from MCEq.operators.legendre import backward_removal, dense_count
+from MCEq.solvers.backends.host import CsrApplyOff, serial_dense_blas
+from MCEq.solvers.backends.imex_host import HostLevelKernel
 
 #: ARS(2,2,2) coefficients.
 GAMMA = 1.0 - 1.0 / np.sqrt(2.0)
@@ -45,6 +47,25 @@ def _offdiagonal(m):
 def _restrict(m, keep):
     """CSR of the entries of ``m`` (COO) where ``keep``."""
     return sp.csr_matrix((m.data[keep], (m.row[keep], m.col[keep])), shape=m.shape)
+
+
+def _inverse(K, xp):
+    """Inverses of the stacked matrices ``K``; on the host in ``config.threads``
+    slices on a thread pool (LAPACK releases the GIL)."""
+    n = max(1, min(int(config.threads), len(K)))
+    if xp is not np or n == 1:
+        return xp.linalg.inv(K)
+    from concurrent.futures import ThreadPoolExecutor
+
+    out = np.empty_like(K)
+    edges = np.linspace(0, len(K), n + 1).astype(int)
+
+    def part(i):
+        out[edges[i] : edges[i + 1]] = np.linalg.inv(K[edges[i] : edges[i + 1]])
+
+    with ThreadPoolExecutor(n) as pool:
+        list(pool.map(part, range(n)))
+    return out
 
 
 class ImexOperator:
@@ -95,8 +116,6 @@ class ImexOperator:
         }
         self._host = None
         if xp is np:  # the threaded CSR kernel of the ETD2 extension
-            from MCEq.solvers.backends.host import CsrApplyOff
-
             empty = sp.csr_matrix(int_m.shape)
             self._host = {
                 "implicit": CsrApplyOff(self.int_imp, self.dec_off),
@@ -126,16 +145,21 @@ class ImexOperator:
             y[:n_D] = self.xp.tensordot(self.mix, y[:n_D], axes=1)
         return y
 
-    def _apply(self, name, xs, ri=0.0):
-        """``name`` applied to ``xs``; ``"implicit"`` is ``int_imp + ri dec_off``."""
+    def _apply(self, name, xs, ri=0.0, out=None):
+        """``name`` applied to ``xs``, or added to ``out``; ``"implicit"`` is ``int_imp + ri dec_off``."""
         flat = xs.reshape(self.n_k * self.N, -1)
         if self._host is not None:
-            return self._host[name].product(flat, ri).reshape(xs.shape)
+            acc = None if out is None else out.reshape(flat.shape)
+            return self._host[name].product(flat, ri, acc).reshape(xs.shape)
         if name == "implicit":
-            out = self._dev["int_imp"] @ flat + ri * (self._dev["dec_off"] @ flat)
+            y = self._dev["int_imp"] @ flat + ri * (self._dev["dec_off"] @ flat)
         else:
-            out = self._dev[name] @ flat
-        return out.reshape(xs.shape)
+            y = self._dev[name] @ flat
+        y = y.reshape(xs.shape)
+        if out is None:
+            return y
+        out += y
+        return out
 
     @staticmethod
     def _diagonal(d, xs):
@@ -145,12 +169,10 @@ class ImexOperator:
     def implicit(self, x, ri):
         """``F_imp(x)`` at inverse density ``ri``."""
         xs = self.coupled(x)
-        produced = self._apply("implicit", xs, ri)
-        return (
-            self._diagonal(self.d_int + ri * self.d_dec, xs)
-            + self._mixed(produced)
-            + self._apply("band_off", xs)
-        )
+        out = self._mixed(self._apply("implicit", xs, ri))
+        self._apply("band_off", xs, out=out)
+        out += self._diagonal(self.d_int + ri * self.d_dec, xs)
+        return out
 
     def explicit(self, x, ri, sources=None):
         """``F_exp(x)``: hadronic production (``ri`` unused), plus the :class:`TangentSources` ``sources``."""
@@ -279,8 +301,6 @@ class LevelSweep:
             in_corner = low[self.perm]
             self.corner = np.flatnonzero(in_corner)
         if self.xp is np:
-            from MCEq.solvers.backends.imex_host import HostLevelKernel
-
             self._kernel = HostLevelKernel(self)
         else:
             from MCEq.solvers.backends.imex_cuda import CudaLevelKernel
@@ -325,10 +345,8 @@ class LevelSweep:
             n_P = op.T_P.shape[0]
             wc = w[xp.asarray(self.corner), :n_P]
             K = xp.eye(n_P)[None] - c * op.T_P[None, :, :n_P] * wc[:, None, :]
-            K = K.astype(
-                self._kernel.dtype
-            )  # preconditioner only: the kernel's precision
-            kinv = xp.linalg.inv(K)
+            # preconditioner only: the kernel's precision
+            kinv = _inverse(K.astype(self._kernel.dtype), xp)
         self._kernel.set_step((c, ri, den, w, kinv))
 
     def solve(self, rhs):
@@ -339,10 +357,13 @@ class LevelSweep:
         return xp.moveaxis(x[xp.asarray(self.inv_perm)], 0, 1).reshape(rhs.shape)
 
 
-def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np):
+def gmres(
+    apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np, work=None
+):
     """Right-preconditioned restarted GMRES on arrays of any shape and module ``xp``.
 
     Returns ``(x, iterations)``; stops at ``|b - apply(x)| <= rtol |b|`` or after ``maxiter`` iterations.
+    ``work``: a dict that keeps the Krylov bases between calls.
     """
     shape = b.shape
     b = b.ravel()
@@ -351,8 +372,13 @@ def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np)
     if b_norm == 0.0:
         return x.reshape(shape), 0
     its = 0
-    V = xp.empty((restart + 1, b.size), dtype=b.dtype)
-    Z = xp.empty((restart, b.size), dtype=b.dtype)
+    work = {} if work is None else work
+    if work.get("shape") != (restart, b.size, b.dtype):
+        work.clear()
+        work["shape"] = (restart, b.size, b.dtype)
+        work["V"] = xp.empty((restart + 1, b.size), dtype=b.dtype)
+        work["Z"] = xp.empty((restart, b.size), dtype=b.dtype)
+    V, Z = work["V"], work["Z"]
     while True:
         r = b - apply(x.reshape(shape)).ravel()
         beta = float(xp.linalg.norm(r))
@@ -361,7 +387,7 @@ def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np)
         H = np.zeros((restart + 1, restart))
         g = np.zeros(restart + 1)
         g[0] = beta
-        V[0] = r / beta
+        xp.divide(r, beta, out=V[0])
         for j in range(restart):
             Z[j] = precond(V[j].reshape(shape)).ravel()
             v = apply(Z[j].reshape(shape)).ravel()
@@ -370,7 +396,7 @@ def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np)
                 v -= V[: j + 1].T @ h
                 H[: j + 1, j] += _to_host(h)
             H[j + 1, j] = float(xp.linalg.norm(v))
-            V[j + 1] = v / H[j + 1, j]
+            xp.divide(v, H[j + 1, j], out=V[j + 1])
             its += 1
             y = np.linalg.lstsq(H[: j + 2, : j + 1], g[: j + 2], rcond=None)[0]
             res = np.linalg.norm(H[: j + 2, : j + 1] @ y - g[: j + 2])
@@ -395,6 +421,7 @@ class ImexStepper:
     def __init__(self, op, e_tot, rtol=1e-8, gpu=None):
         self.op, self.rtol, self.gpu = op, rtol, gpu
         self.sweep = LevelSweep(op, e_tot)
+        self._work = {}  # GMRES bases, kept across solves
         self.tangent = None
         self.iterations = []
 
@@ -403,13 +430,21 @@ class ImexStepper:
         op = self.op
         scale = op.xp.linalg.norm(rhs.reshape(op.n_k * op.N, -1), axis=0)
         scale[scale == 0.0] = 1.0
+
+        def apply(v):
+            out = op.implicit(v, ri)
+            out *= -c
+            out += v
+            return out
+
         x, its = gmres(
-            lambda v: v - c * op.implicit(v, ri),
+            apply,
             rhs / scale,
             self.sweep.solve,
             x0=None if x0 is None else x0 / scale,
             rtol=self.rtol,
             xp=op.xp,
+            work=self._work,
         )
         self.iterations.append(its)
         return x * scale
@@ -455,7 +490,7 @@ def imex_driver(nsteps, dX, rho_inv, stepper, phi, grid_idcs=(), tangent=None):
     phi = np.asarray(phi, dtype=np.float64)
     snapshots = {int(k) for k in grid_idcs}
     grid_sol = []
-    with _device_context(stepper):
+    with _device_context(stepper), serial_dense_blas(op.xp):
         stepper.tangent = None if tangent is None else TangentSources(tangent, op)
         x = op.xp.asarray(phi.reshape((op.n_k, op.N) + phi.shape[1:]))
         for k in range(nsteps):
