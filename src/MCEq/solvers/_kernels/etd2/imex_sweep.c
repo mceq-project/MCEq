@@ -10,6 +10,9 @@
  * y = Kinv u, X = z + c w y, Xs = X + y on the leading nP modes; else
  * X = Xs = z.
  *
+ * The entry values are fp32 (the sweep is GMRES's preconditioner; halving
+ * their bytes halves the memory traffic that bounds it), sums and states fp64.
+ *
  * Per level two passes on the workers: the sums p, q over (state, chunk of
  * modes; the modes are split only as far as small levels need it to keep
  * 4 items per worker), then z and the corner per state. Every value has one writer
@@ -33,7 +36,8 @@ typedef struct
     int a, n, nch, mch, rows, nk, K, nD, nP;
     const int64_t *m_ptr, *b_ptr;
     const int *m_col, *b_col, *slot;
-    const double *va, *vd, *vb, *mix, *tp, *kinv, *den, *w, *rhs;
+    const float *va, *vd, *vb;
+    const double *mix, *tp, *kinv, *den, *w, *rhs;
     double c, ri;
     double *X, *Xs, *P, *Q, *scratch;
 } sweep_args;
@@ -51,7 +55,7 @@ static void gather_item(int b, void *ctx)
     for (int64_t e = s->m_ptr[r]; e < s->m_ptr[r + 1]; ++e)
     {
         const double *x = s->Xs + (size_t)s->m_col[e] * nk * K;
-        const double *va = s->va + e * nk, *vd = s->vd + e * nk;
+        const float *va = s->va + e * nk, *vd = s->vd + e * nk;
         if (K == 1) /* contiguous over the modes */
             for (int l = l0; l < l1; ++l)
                 p[l] += (va[l] + ri * vd[l]) * x[l];
@@ -66,7 +70,7 @@ static void gather_item(int b, void *ctx)
     for (int64_t e = s->b_ptr[r]; e < s->b_ptr[r + 1]; ++e)
     {
         const double *x = s->Xs + (size_t)s->b_col[e] * nk * K;
-        const double *vb = s->vb + e * nk;
+        const float *vb = s->vb + e * nk;
         if (K == 1)
             for (int l = l0; l < l1; ++l)
                 q[l] += vb[l] * x[l];
@@ -137,9 +141,9 @@ static void finish_block(int b, void *ctx)
  * Returns -1 if the scratch allocation failed. */
 MCEQ_EXPORT int imex_sweep_f64(int n_lev, const int *lev, int nk, int K, int nD,
                                int nP, const int64_t *m_ptr, const int *m_col,
-                               const double *va, const double *vd,
+                               const float *va, const float *vd,
                                const int64_t *b_ptr, const int *b_col,
-                               const double *vb, const double *mix,
+                               const float *vb, const double *mix,
                                const double *tp, const double *kinv,
                                const int *slot, const double *den,
                                const double *w, double c, double ri,

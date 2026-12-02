@@ -2,7 +2,7 @@
 the ``imex_sweep_f64`` kernel of :mod:`MCEq.solvers._kernels.etd2`, threaded
 over the states of a level on ``config.threads`` workers."""
 
-from ctypes import POINTER, c_double, c_int, c_longlong
+from ctypes import POINTER, c_double, c_float, c_int, c_longlong
 
 import numpy as np
 
@@ -14,7 +14,9 @@ def _p(a, ctype):
 
 
 class HostLevelKernel:
-    """The sweep of a numpy :class:`MCEq.solvers.imex.LevelSweep` in fp64."""
+    """The sweep of a numpy :class:`MCEq.solvers.imex.LevelSweep`: entry values
+    in fp32 (the sweep is the preconditioner and bound by their memory
+    traffic), sums, states and the corner algebra in fp64."""
 
     dtype = np.dtype(np.float64)
 
@@ -29,7 +31,7 @@ class HostLevelKernel:
             return (
                 f64(ptr, dtype=np.int64),
                 f64(cols, dtype=np.int32),
-                *(f64(v, dtype=np.float64) for v in vals),
+                *(f64(v, dtype=np.float32) for v in vals),
             )
 
         m_ptr, m_col, va, vd = csr(*sweep._mixed)
@@ -61,11 +63,11 @@ class HostLevelKernel:
         self._mats = (
             _p(m_ptr, c_longlong),
             _p(m_col, c_int),
-            _p(va, c_double),
-            _p(vd, c_double),
+            _p(va, c_float),
+            _p(vd, c_float),
             _p(b_ptr, c_longlong),
             _p(b_col, c_int),
-            _p(vb, c_double),
+            _p(vb, c_float),
             _p(mix, c_double),
             _p(tp, c_double),
         )
