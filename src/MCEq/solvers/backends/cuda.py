@@ -248,6 +248,22 @@ class _DeviceCsr:
         self.data = cp.asarray(data, dtype=dtype)
 
 
+def left_matmul(matrix, plane, out=None):
+    """The device form of :func:`MCEq.solvers.numerics.left_matmul`; ``out``
+    may be ``plane`` (in place)."""
+    import cupy as cp
+
+    plane_2d = plane.reshape(plane.shape[0], -1)
+    if out is None:
+        return (matrix @ plane_2d).reshape((matrix.shape[0],) + plane.shape[1:])
+    res = out.reshape(matrix.shape[0], -1)
+    if cp.may_share_memory(res, plane_2d):
+        res[...] = matrix @ plane_2d
+    else:
+        cp.matmul(matrix, plane_2d, out=res)
+    return out
+
+
 class CudaSpmm:
     """``out = acc out + int_off x + ri dec_off x``, the off-diagonal product
     ``F = N x`` of the ETD2 step (:ref:`solver-math`, stages 2 and 4), on the
@@ -457,13 +473,7 @@ class CudaBackend:
         per lane."""
         self._off(x, out, ri)
 
-    def left_matmul(self, matrix, plane, out=None):
-        """The device form of :func:`MCEq.solvers.numerics.left_matmul`."""
-        plane_2d = plane.reshape(plane.shape[0], -1)
-        if out is None:
-            return (matrix @ plane_2d).reshape((matrix.shape[0],) + plane.shape[1:])
-        self.cp.matmul(matrix, plane_2d, out=out.reshape(matrix.shape[0], -1))
-        return out
+    left_matmul = staticmethod(left_matmul)
 
     def diag_factors(self, h, ri):
         """``eD, h phi1, h phi2`` of ``h (d_int + ri d_dec)``, broadcastable

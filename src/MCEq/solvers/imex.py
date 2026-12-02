@@ -15,8 +15,8 @@ from scipy.sparse.csgraph import connected_components
 from MCEq import config
 from MCEq.operators.compiled import mode_pattern
 from MCEq.operators.legendre import backward_removal, dense_count
-from MCEq.solvers.backends.cuda import CudaSpmm
-from MCEq.solvers.backends.host import CsrApplyOff, serial_dense_blas
+from MCEq.solvers.backends import DerivativeProducts, cuda, make_spmm
+from MCEq.solvers.backends.host import left_matmul, parallel_slices, serial_dense_blas
 from MCEq.solvers.backends.imex_host import HostLevelKernel
 
 #: ARS(2,2,2) coefficients.
@@ -63,25 +63,6 @@ def _offdiagonal(m, N, name):
     return _restrict(m, (rows != m.indices) & (m.data != 0), rows)
 
 
-_POOL = None
-
-
-def _parallel(fn, n, grain=1):
-    """``fn(lo, hi)`` over ``config.threads`` slices of ``range(n)`` (at least ``grain`` each) on a persistent
-    thread pool, for numpy calls that release the GIL; idle pool threads block instead of spinning."""
-    global _POOL
-    t = max(1, min(int(config.threads), n // grain))
-    if t == 1:
-        fn(0, n)
-        return
-    if _POOL is None or _POOL._max_workers < t:
-        from concurrent.futures import ThreadPoolExecutor
-
-        _POOL = ThreadPoolExecutor(t)
-    edges = np.linspace(0, n, t + 1).astype(int)
-    list(_POOL.map(lambda i: fn(edges[i], edges[i + 1]), range(t)))
-
-
 def _inverse(K, xp):
     """Inverses of the stacked matrices ``K``, on the host in slices on the thread pool."""
     if xp is not np:
@@ -91,7 +72,7 @@ def _inverse(K, xp):
     def part(a, b):
         out[a:b] = np.linalg.inv(K[a:b])
 
-    _parallel(part, len(K))
+    parallel_slices(part, len(K))
     return out
 
 
@@ -105,7 +86,7 @@ def _dots(V, v, xp):
     def part(a, b):
         parts[next(slot)] = V[:, a:b] @ v[a:b]
 
-    _parallel(part, v.size, 1 << 16)
+    parallel_slices(part, v.size, 1 << 16)
     return parts.sum(axis=0)
 
 
@@ -118,14 +99,7 @@ def _sub_combination(v, V, h, xp):
     def part(a, b):
         v[a:b] -= h @ V[:, a:b]
 
-    _parallel(part, v.size, 1 << 16)
-
-
-def _spmm(xp, a, b, n_k):
-    """``a x + ri b x`` on the backend of ``xp``: the threaded CSR kernel or the CUDA kernel."""
-    if xp is np:
-        return CsrApplyOff(a, b, n_k=n_k)
-    return CudaSpmm(xp, a, b, np.float64, n_k=n_k)
+    parallel_slices(part, v.size, 1 << 16)
 
 
 class ImexOperator:
@@ -151,6 +125,8 @@ class ImexOperator:
     ):
         asarray = _device(xp)[0]
         self.xp, self.n_k = xp, n_k
+        # dense mode algebra: threaded on the host, one GEMM on the device
+        self._lmm = left_matmul if xp is np else cuda.left_matmul
         self.N = N = int_m.shape[0] // n_k
         d_int = int_m.diagonal() + band.diagonal()
         self.d_int = asarray(d_int.reshape(n_k, N))
@@ -168,11 +144,10 @@ class ImexOperator:
         self.dec_off = _offdiagonal(dec_m, N, "dec_m")
         self.band_off = _offdiagonal(band, N, "band")
 
-        empty = sp.csr_matrix(int_m.shape)
         self._products = {
-            "implicit": _spmm(xp, self.int_imp, self.dec_off, n_k),
-            "int_exp": _spmm(xp, self.int_exp, empty, n_k),
-            "band_off": _spmm(xp, self.band_off, empty, n_k),
+            "implicit": make_spmm(xp, self.int_imp, self.dec_off, n_k),
+            "int_exp": make_spmm(xp, self.int_exp, n_k=n_k),
+            "band_off": make_spmm(xp, self.band_off, n_k=n_k),
         }
 
         self.mix = None if mix is None else asarray(mix)
@@ -183,28 +158,19 @@ class ImexOperator:
             self._low_dev = asarray(self.low)
 
     def coupled(self, x):
-        """The operand ``S x`` of the transport, mode-major."""
+        """The operand ``S x`` of the transport, mode-major: ``T_P`` added on the low-energy states."""
         if self.T_P is None:
             return x
         xs = x.copy()
         low = self._low_dev
-        xs[: self.T_P.shape[0], low] += self.xp.tensordot(self.T_P, x[:, low], axes=1)
+        xs[: self.T_P.shape[0], low] += self._lmm(self.T_P, x[:, low])
         return xs
 
     def _mix(self, y):
         """The backward-removal mixing of the leading modes of ``y``, in place."""
-        if self.mix is None:
-            return y
-        n_D = self.mix.shape[0]
-        if self.xp is not np:
-            y[:n_D] = self.xp.tensordot(self.mix, y[:n_D], axes=1)
-            return y
-        lead = y[:n_D].reshape(n_D, -1)
-
-        def part(a, b):
-            lead[:, a:b] = self.mix @ lead[:, a:b]
-
-        _parallel(part, lead.shape[1], 1 << 10)
+        if self.mix is not None:
+            lead = y[: self.mix.shape[0]]
+            self._lmm(self.mix, lead, out=lead)
         return y
 
     def _apply(self, name, xs, ri=0.0, out=None):
@@ -263,37 +229,26 @@ class TangentSources:
     """
 
     def __init__(self, tangent, op):
-        asarray, csr = _device(op.xp)
-        mats = [sp.csr_matrix(m) for m in tangent._mats]
-        self.n, self.curvature = len(mats), bool(tangent.curvature)
+        self.n, self.curvature = len(tangent._mats), bool(tangent.curvature)
         self.groups = int(getattr(tangent, "groups", 1))
         self.width = 1 + self.n * (2 if self.curvature else 1) + int(tangent.extra)
         self.dim = op.n_k * op.N
-        offs = [_offdiagonal(m, op.N, "tangent") for m in mats]
-        self.diagonal = asarray(
-            np.stack([m.diagonal() for m in mats], axis=1)
-        )  # (dim, n)
-        self.stacked = csr(sp.vstack(offs, format="csr"))  # (n dim, dim)
-        self.block = csr(sp.block_diag(offs, format="csr")) if self.curvature else None
+        self.G = DerivativeProducts(tangent._mats, op.xp, op.n_k)
         self.xp = op.xp
-
-    def _per_parameter(self, flat):
-        """``(n dim, groups)`` -> ``(dim, groups, n)``."""
-        return flat.reshape(self.n, self.dim, self.groups).transpose(1, 2, 0)
 
     def terms(self, xs):
         """``(off, diagonal)`` source terms for the coupled operand ``xs`` ``(n_k, N, K)``."""
-        xp, n = self.xp, self.n
+        xp, n, G = self.xp, self.n, self.G
         x = xs.reshape(self.dim, self.groups, self.width)
         off, diagonal = xp.zeros_like(x), xp.zeros_like(x)
-        phi = x[:, :, 0]
-        off[:, :, 1 : 1 + n] = self._per_parameter(self.stacked @ phi)
-        diagonal[:, :, 1 : 1 + n] = self.diagonal[:, None, :] * phi[:, :, None]
+        phi, psi = x[:, :, 0], x[:, :, 1 : 1 + n]
+        for k in range(n):  # G_k S phi; second derivatives 2 G_k S psi_k
+            off[:, :, 1 + k] = G.off(k, phi)
+            if self.curvature:
+                off[:, :, 1 + n + k] = 2.0 * G.off(k, psi[:, :, k])
+        diagonal[:, :, 1 : 1 + n] = G.diagonal[:, None, :] * phi[:, :, None]
         if self.curvature:
-            psi = x[:, :, 1 : 1 + n]
-            flat = psi.transpose(2, 0, 1).reshape(n * self.dim, self.groups)
-            off[:, :, 1 + n : 1 + 2 * n] = 2.0 * self._per_parameter(self.block @ flat)
-            diagonal[:, :, 1 + n : 1 + 2 * n] = 2.0 * self.diagonal[:, None, :] * psi
+            diagonal[:, :, 1 + n : 1 + 2 * n] = 2.0 * G.diagonal[:, None, :] * psi
         return off.reshape(xs.shape), diagonal.reshape(xs.shape)
 
 

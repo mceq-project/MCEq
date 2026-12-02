@@ -24,13 +24,15 @@ import scipy.sparse as sp
 from MCEq import config
 from MCEq.operators.compiled import PATTERN_SLACK, coupled_corner, mode_pattern
 from MCEq.solvers import numerics
-from MCEq.solvers.numerics import diagonal_factors, left_matmul, step_buffers
+from MCEq.solvers.numerics import diagonal_factors, step_buffers
 
 __all__ = [
     "CsrApplyOff",
     "CtypesApplyOff",
     "HostBackend",
     "cpu_backend",
+    "left_matmul",
+    "parallel_slices",
     "serial_dense_blas",
     "state_dtype",
 ]
@@ -55,6 +57,48 @@ def serial_dense_blas(xp):
 
     blas = ThreadpoolController().select(internal_api=["openblas", "blis"])
     return blas.limit(limits=1)
+
+
+_POOL = None
+
+
+def parallel_slices(fn, n, grain=1):
+    """``fn(lo, hi)`` over ``config.threads`` slices of ``range(n)`` (at least
+    ``grain`` each) on a persistent thread pool, for numpy calls that release
+    the GIL; idle pool threads block instead of spinning."""
+    global _POOL
+    t = max(1, min(int(config.threads), n // grain))
+    if t == 1:
+        fn(0, n)
+        return
+    if _POOL is None or _POOL._max_workers < t:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _POOL = ThreadPoolExecutor(t)
+    edges = np.linspace(0, n, t + 1).astype(int)
+    list(_POOL.map(lambda i: fn(edges[i], edges[i + 1]), range(t)))
+
+
+def left_matmul(matrix, plane, out=None):
+    """:func:`MCEq.solvers.numerics.left_matmul` on column slices of the
+    thread pool: the dense mode algebra runs under the one-thread BLAS limit
+    of :func:`serial_dense_blas`. ``out`` may be ``plane`` (in place)."""
+    plane_2d = plane.reshape(plane.shape[0], -1)
+    shape = (matrix.shape[0], plane_2d.shape[1])
+    if out is None:
+        res = np.empty(shape, dtype=np.result_type(matrix, plane_2d))
+    else:
+        res = out.reshape(shape)
+    in_place = np.may_share_memory(res, plane_2d)
+
+    def part(a, b):
+        if in_place:  # a slice's columns depend only on themselves
+            res[:, a:b] = matrix @ plane_2d[:, a:b]
+        else:
+            np.matmul(matrix, plane_2d[:, a:b], out=res[:, a:b])
+
+    parallel_slices(part, shape[1], 1 << 12)
+    return res.reshape((matrix.shape[0],) + plane.shape[1:]) if out is None else out
 
 
 def state_dtype(dtype):
