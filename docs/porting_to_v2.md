@@ -48,7 +48,7 @@ the ETD2RK exponential integrator, which propagates every species explicitly.
 | `leading_process`, `stability_margin`, `dXmax` | `config.etd2_path` (`eps`, `dX_max`, `dX_min`, `fd_span`), or the same keywords of `solve()` |
 | `hybrid_crossover`, `adv_set["no_mixing"]`, `adv_set["exclude_from_mixing"]` | removed; `adv_set["force_resonance"]` (absolute PDG IDs) treats chosen particles as resonances |
 | `adv_set["disable_resonance_decay"]`, `adv_set["disable_leading_mesons"]` | removed |
-| `kernel_config = "numpy"/"MKL"/"CUDA"/"accelerate"` | unchanged; the full names are `numpy_etd2`, `mkl_etd2`, `cuda_etd2`, `accelerate_etd2`. `"auto"` tries Accelerate, MKL, numpy; CUDA is only used when requested |
+| `kernel_config = "numpy"/"MKL"/"CUDA"/"accelerate"` | unchanged; the full names are `numpy_etd2`, `mkl_etd2`, `cuda_etd2`, `accelerate_etd2`; new: `cpu_etd2` (`"cpu"`), MCEq's compiled kernels. `"auto"` tries MKL, then the compiled kernels; CUDA is only used when requested |
 | `base_url`, `release_tag`, `file_checksum` | `config.mceq_db_manifest` |
 
 `solve()` takes `eps`, `dX_max`, `dX_min`, `fd_span`, `X_start` and `dtype`

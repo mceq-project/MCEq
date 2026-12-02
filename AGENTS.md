@@ -68,8 +68,9 @@ under `docs/` (Sphinx).
 ## What changed in v2 (vs. the 1.x API users may know)
 
 - **ETD2RK exponential integrator** replaces the forward-Euler solvers; kernels
-  are `numpy_etd2`, `mkl_etd2`, `accelerate_etd2`, and CUDA
-  (`src/MCEq/solvers.py`). `config.kernel_config = "auto"` picks the fastest.
+  are `cpu_etd2` (compiled CSR kernels), `numpy_etd2`, `mkl_etd2`,
+  `accelerate_etd2`, and CUDA (`src/MCEq/solvers/`). `config.kernel_config =
+  "auto"` takes MKL if installed, else `cpu_etd2`.
 - **Resonance approximation retired** — short-lived resonances are handled by
   the integrator directly; no `hybrid`/resonance-approx code paths remain.
 - **Location-centered MSIS atmospheres** with azimuth dependence and

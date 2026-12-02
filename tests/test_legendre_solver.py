@@ -235,11 +235,10 @@ def test_cuda_band_is_uploaded_with_the_operator(system, monkeypatch):
     assert np.isfinite(sol).all()
 
 
-@pytest.mark.parametrize("backend", ["numpy", "mkl"])
-def test_step_loop_runs_openblas_serial_on_mkl(system, backend, monkeypatch):
-    """Inside the step loop of the MKL backend OpenBLAS runs at one thread and
-    MKL keeps its pool; other backends and the pools after the loop are
-    untouched."""
+@pytest.mark.parametrize("backend", ["numpy", "cpu", "mkl"])
+def test_step_loop_runs_openblas_serial_on_host(system, backend, monkeypatch):
+    """Inside the step loop of a host backend OpenBLAS runs at one thread and
+    MKL keeps its pool; the pools after the loop are untouched."""
     from threadpoolctl import ThreadpoolController, threadpool_limits
 
     import MCEq.solvers.etd2 as etd2
@@ -279,8 +278,7 @@ def test_step_loop_runs_openblas_serial_on_mkl(system, backend, monkeypatch):
         except (OSError, RuntimeError) as exc:
             pytest.skip(f"{backend} unavailable: {exc}")
         after = ThreadpoolController().info(), mkl_threads()
-    serial = backend == "mkl"
-    assert threads(seen[0][0], "openblas") == ({1} if serial else {2})
+    assert threads(seen[0][0], "openblas") == {1}
     assert seen[0][1] == after[1]
     assert threads(after[0], "openblas") == {2}
 

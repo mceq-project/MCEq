@@ -34,12 +34,13 @@ def _fp32_scale(phi, phi0_per_pixel=None):
 
 
 def _serial_dense_blas(be):
-    """Limit OpenBLAS/BLIS to one thread while MKL runs the SpMM.
+    """Limit OpenBLAS/BLIS to one thread on the host backends, whose sparse
+    product and C stages use the thread budget.
 
-    MKL's spinning threads otherwise stall the small dense GEMMs numpy sends
-    to another BLAS on the same cores.
+    Their workers otherwise compete with the BLAS workers for the same cores,
+    and the small dense GEMMs numpy sends to OpenBLAS stall.
     """
-    if be.name != "mkl":
+    if be.xp is not np:
         return nullcontext()
     from threadpoolctl import ThreadpoolController
 

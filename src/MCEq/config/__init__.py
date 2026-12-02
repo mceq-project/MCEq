@@ -129,7 +129,10 @@ e_max = 1e11
 enable_em = False
 
 #: ETD2RK kernel implementation. Choices:
-#:   "auto"            — pick the best available ETD2 kernel (see below).
+#:   "auto"            — MKL if installed, else the compiled CPU kernels
+#:                       (CUDA only on request).
+#:   "cpu_etd2"        — MCEq's compiled multithreaded CSR kernels (every
+#:                       platform; OpenMP threads on Linux, GCD on macOS).
 #:   "numpy_etd2"      — pure-numpy ETD2RK (always available).
 #:   "accelerate_etd2" — Apple Accelerate-backed ETD2RK (macOS only).
 #:   "mkl_etd2"        — Intel MKL-backed ETD2RK (Linux/Windows; faster
@@ -420,6 +423,7 @@ _LAZY = {
     "has_mkl": lambda: detect.has_mkl(),
     "has_cuda": lambda: detect.has_cuda(),
     "has_accelerate": lambda: detect.has_accelerate(),
+    "has_cpu_kernels": lambda: detect.has_cpu_kernels(),
     "mkl_path": lambda: detect.mkl_library_path(),
     "kernel_config": lambda: detect.resolve_kernel(_kernel_config_request),
     "pf": lambda: platform.platform(),

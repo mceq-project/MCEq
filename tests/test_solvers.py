@@ -536,6 +536,7 @@ def test_solve_etd2_numpy_multirhs_matches_single_rhs_toy(K):
     "kernel",
     [
         "numpy_etd2",
+        "cpu_etd2",
         pytest.param(
             "accelerate_etd2",
             marks=pytest.mark.skipif(
@@ -2612,3 +2613,68 @@ def test_solve_fullsky_returns_the_pixel_index_on_request(mceq_sib21):
     assert index.tolist() == [[i, j] for i in range(2) for j in range(3)]
     assert index is res.pixel_index
     assert res.sol.shape[1] == 6
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("K", [1, 3, 8, 15, 70])
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("per_lane", [False, True])
+def test_csr_apply_off_matches_scipy(monkeypatch, dtype, K, threads, per_lane):
+    """``int_off x + ri dec_off x`` against scipy: column chunks of 8, 4, 2, 1,
+    serial and threaded row blocks, a scalar ``ri`` or one per lane, then
+    accumulated onto the first result."""
+    import scipy.sparse as sp
+
+    from MCEq.solvers.backends.host import CsrApplyOff
+
+    monkeypatch.setattr(config, "mkl_threads", threads)
+    rng = np.random.default_rng(7)
+    dim = 300
+    A = sp.random(dim, dim, density=0.05, random_state=1, format="csr")
+    B = sp.random(dim, dim, density=0.02, random_state=2, format="lil")
+    B[5] = 0.0  # an empty row
+    B = B.tocsr()
+    x = rng.uniform(-1, 1, (dim, K)).astype(dtype)
+    ri = rng.uniform(0.5, 2, K) if per_lane else 0.7
+    out = np.full((dim, K), np.nan, dtype=dtype)
+    f = CsrApplyOff(A, B, dtype=dtype)
+    f.bind(dim, K, 1)
+    f(x, out, np.asarray(ri, dtype=dtype) if per_lane else ri)
+    x64 = x.astype(np.float64)
+    ref = A @ x64 + (B @ x64) * ri
+    f(x, out, np.asarray(ri, dtype=dtype) if per_lane else ri, accumulate=True)
+    ref = 2 * ref
+    rtol = 1e-12 if dtype is np.float64 else 1e-5
+    np.testing.assert_allclose(out, ref, rtol=rtol, atol=rtol * np.abs(ref).max())
+
+
+@pytest.mark.parametrize("shape", ["shared", "lanes", "lane_diagonals"])
+def test_c_diag_factors_match_numpy(monkeypatch, shape):
+    """The C diagonal factors equal :func:`MCEq.solvers.numerics.diagonal_factors`
+    bit for bit across both Taylor branches, with a lane at ``h == 0``."""
+
+    from MCEq.solvers import numerics
+    from MCEq.solvers.backends.host import HostBackend
+
+    rng = np.random.default_rng(3)
+    dim, K = 5000, 7
+    mag = 10.0 ** rng.uniform(-8, 1, dim)
+    d_int, d_dec = -mag, -rng.uniform(0, 1, dim) * mag
+    if shape == "shared":
+        h, ri, bshape = 0.37, 1.3, (dim,)
+    else:
+        h, ri, bshape = rng.uniform(0, 5, K), rng.uniform(0.1, 3, K), (dim, K)
+        h[2] = 0.0
+        if shape == "lane_diagonals":
+            s = rng.uniform(0.5, 2, (dim, K))
+            d_int, d_dec = d_int[:, None] * s, d_dec[:, None] * s
+    ref = numerics.step_buffers(bshape)
+    numerics.diagonal_factors(h, ri, d_int, d_dec, ref)
+    be = HostBackend.__new__(HostBackend)
+    be.d_int, be.d_dec, be._threads = d_int, d_dec, 4
+    be._lane = np.empty((2, 1 if shape == "shared" else K))
+    be._lane_rows, be._ptr_cache, be._ptr = tuple(be._lane), {}, None
+    got = numerics.step_buffers(bshape)
+    be._diagonal_factors(h, ri, got)
+    for name in ("eD", "phi1", "phi2"):
+        np.testing.assert_array_equal(got[name], ref[name])

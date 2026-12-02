@@ -13,6 +13,7 @@ import sys
 KERNELS = {
     "accelerate_etd2": "has_accelerate",
     "mkl_etd2": "has_mkl",
+    "cpu_etd2": "has_cpu_kernels",
     "numpy_etd2": None,
     "cuda_etd2": "has_cuda",
 }
@@ -23,16 +24,18 @@ ALIASES = {
     "mkl": "mkl_etd2",
     "cuda": "cuda_etd2",
     "numpy": "numpy_etd2",
+    "cpu": "cpu_etd2",
 }
 
 #: Order "auto" tries. CUDA is never chosen automatically: creating a GPU
 #: context is slow and a matching cupy build may be missing.
-AUTO_ORDER = ("accelerate_etd2", "mkl_etd2", "numpy_etd2")
+AUTO_ORDER = ("mkl_etd2", "cpu_etd2", "numpy_etd2")
 
 _UNAVAILABLE = {
     "has_cuda": "CUDA unavailable. Make sure cupy is installed and a device is visible.",
     "has_mkl": "MKL unavailable. Make sure Intel MKL is installed.",
     "has_accelerate": "Accelerate unavailable. Only on MacOS.",
+    "has_cpu_kernels": "The compiled ETD2 kernels are missing; reinstall MCEq.",
 }
 
 
@@ -57,6 +60,16 @@ def mkl_library_path():
 @functools.cache
 def has_mkl():
     return mkl_library_path().is_file()
+
+
+@functools.cache
+def has_cpu_kernels():
+    """True if the compiled ETD2 extension is installed."""
+    import sysconfig
+
+    folder = pathlib.Path(__file__).parents[1] / "solvers" / "_kernels" / "etd2"
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    return any(folder.glob(f"_libetd2_kernels*{suffix}"))
 
 
 @functools.cache

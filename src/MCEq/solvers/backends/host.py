@@ -2,11 +2,13 @@
 
 :class:`HostBackend` executes every stage of
 :func:`MCEq.solvers.etd2.etd2_driver` on host arrays and delegates the
-off-diagonal SpMM to an ``apply_off`` binding: scipy (:class:`ScipyApplyOff`),
-MKL (:mod:`MCEq.solvers.backends.mkl`) or Apple Accelerate
-(:mod:`MCEq.solvers.backends.accelerate`). The predictor and the corrector run
-in C (:mod:`MCEq.solvers._kernels.etd2`), with the numpy lowering of
-:mod:`MCEq.solvers.numerics` as the fallback.
+off-diagonal SpMM to an ``apply_off`` binding: the CSR kernel of
+:mod:`MCEq.solvers._kernels.etd2` (:class:`CsrApplyOff`), scipy
+(:class:`ScipyApplyOff`), MKL (:mod:`MCEq.solvers.backends.mkl`) or Apple
+Accelerate (:mod:`MCEq.solvers.backends.accelerate`). The diagonal factors,
+the predictor, the corrector and the loss band of Legendre operators run in C
+(:mod:`MCEq.solvers._kernels.etd2`) on ``config.mkl_threads`` workers, with
+the numpy lowering of :mod:`MCEq.solvers.numerics` and scipy as the fallback.
 
 Precision rule of every backend: the diagonals and the phi factors are
 evaluated in fp64 and cast once to the state dtype; the state, the scratch
@@ -15,10 +17,12 @@ the driver solves for ``s * phi`` with ``s`` a power of two
 (:func:`MCEq.solvers.etd2._fp32_scale`).
 """
 
-from ctypes import POINTER, c_double, c_float
+from ctypes import POINTER, c_double, c_float, c_int, c_longlong
 
 import numpy as np
+import scipy.sparse as sp
 
+from MCEq import config
 from MCEq.operators.compiled import coupled_corner
 from MCEq.solvers import numerics
 from MCEq.solvers.numerics import (
@@ -28,9 +32,11 @@ from MCEq.solvers.numerics import (
 )
 
 __all__ = [
+    "CsrApplyOff",
     "CtypesApplyOff",
     "HostBackend",
     "ScipyApplyOff",
+    "cpu_backend",
     "numpy_backend",
     "state_dtype",
 ]
@@ -72,6 +78,100 @@ class ScipyApplyOff:
 
     def close(self):
         pass
+
+
+#: Nonzeros per row block of :class:`CsrApplyOff`.
+_BLOCK_NNZ = 16384
+
+
+def _kernels():
+    """The compiled stage module, or ``None`` when the extension is not built."""
+    try:
+        from MCEq.solvers._kernels import etd2
+    except ImportError:
+        return None
+    return etd2
+
+
+class CsrApplyOff:
+    """``out = int_off x + ri dec_off x`` in one pass of the ``csr_apply_off``
+    kernel over the C-contiguous ``(dim, K)`` buffers of the driver, on
+    ``config.mkl_threads`` workers; with ``accumulate`` the result is added
+    to ``out``. The operators are cast to ``dtype`` once."""
+
+    name = "cpu"
+
+    def __init__(self, int_off, dec_off, dtype=np.float64):
+        self.dtype = np.dtype(dtype)
+        self._ct = POINTER(_C_SCALAR[self.dtype])
+        suffix = "f64" if self.dtype == np.float64 else "f32"
+        self._fn = getattr(_kernels(), "csr_apply_off_" + suffix)
+        csr = []
+        for m in (int_off, dec_off):
+            m = sp.csr_matrix(m, dtype=self.dtype)
+            m.sum_duplicates()
+            csr.append(
+                (
+                    np.ascontiguousarray(m.indptr, dtype=np.int64),
+                    np.ascontiguousarray(m.indices, dtype=np.int32),
+                    np.ascontiguousarray(m.data, dtype=self.dtype),
+                )
+            )
+        self._csr = csr
+        # row blocks of about _BLOCK_NNZ nonzeros, balanced by nonzeros + rows
+        dim = int_off.shape[0]
+        work = csr[0][0] + csr[1][0] + np.arange(dim + 1)
+        nblk = int(min(dim, max(256, work[-1] // _BLOCK_NNZ)))
+        blk = np.searchsorted(work, np.linspace(0, work[-1], nblk + 1))
+        blk[0], blk[-1] = 0, dim
+        self._blk = np.unique(blk).astype(np.intc)
+        self._mats = [self._blk.size - 1, self._blk.ctypes.data_as(POINTER(c_int))]
+        for ptr, ind, val in csr:
+            self._mats += [
+                ptr.ctypes.data_as(POINTER(c_longlong)),
+                ind.ctypes.data_as(POINTER(c_int)),
+                val.ctypes.data_as(self._ct),
+            ]
+        self._ptrs = {}
+
+    def bind(self, dim, K, nsteps):
+        self.K = K
+        self.threads = max(1, int(config.mkl_threads))
+        self._ptrs = {}
+        self._ri = np.zeros(K, dtype=self.dtype)
+        self._ri_p = self._ri.ctypes.data_as(self._ct)
+
+    def _ptr(self, arr):
+        """ctypes pointer of a driver buffer, memoized with the array."""
+        entry = self._ptrs.get(id(arr))
+        if entry is None or entry[0] is not arr:
+            if not arr.flags.c_contiguous:
+                raise ValueError("CsrApplyOff: buffers must be C-contiguous")
+            entry = self._ptrs[id(arr)] = (arr, arr.ctypes.data_as(self._ct))
+        return entry[1]
+
+    def __call__(self, x, out, ri, accumulate=False):
+        per_lane = np.ndim(ri) > 0
+        if per_lane:
+            np.copyto(self._ri, ri)
+        else:
+            self._ri[0] = ri
+        nblk, blk, *mats = self._mats
+        self._fn(
+            nblk,
+            blk,
+            self.K,
+            *mats,
+            self._ri_p,
+            int(per_lane),
+            int(accumulate),
+            self._ptr(x),
+            self._ptr(out),
+            self.threads,
+        )
+
+    def close(self):
+        self._ptrs = {}
 
 
 class CtypesApplyOff:
@@ -134,19 +234,12 @@ class CtypesApplyOff:
 def _fused_stages(dtype):
     """The C predictor / corrector of :mod:`MCEq.solvers._kernels.etd2` at
     ``dtype``, or ``None`` when the extension is not built."""
-    try:
-        from MCEq.solvers._kernels.etd2 import (
-            etd2_corrector_f32,
-            etd2_corrector_f64,
-            etd2_predictor_f32,
-            etd2_predictor_f64,
-        )
-    except ImportError:
+    k = _kernels()
+    if k is None:
         return None
-
     if dtype is np.float64:
-        return etd2_predictor_f64, etd2_corrector_f64
-    return etd2_predictor_f32, etd2_corrector_f32
+        return k.etd2_predictor_f64, k.etd2_corrector_f64
+    return k.etd2_predictor_f32, k.etd2_corrector_f32
 
 
 class HostBackend:
@@ -200,7 +293,15 @@ class HostBackend:
         self._factors = (
             None if fp64 else tuple(np.empty(shape, dtype=self.dtype) for _ in range(3))
         )
+        self._lane = np.empty((2, K if per_lane else 1))
+        self._lane_rows = tuple(self._lane)
+        self._threads = max(1, int(config.mkl_threads))
         self._apply_off.bind(dim, K, nsteps)
+        if self.op.band_off is not None and stages:
+            if self._band is None:
+                empty = sp.csr_matrix(self.op.band_off.shape)
+                self._band = CsrApplyOff(self.op.band_off, empty, self.dtype)
+            self._band.bind(dim, K, nsteps)
 
     def coupling(self):
         """``W, V, Vi`` of the compiled operator in the state dtype."""
@@ -219,7 +320,10 @@ class HostBackend:
 
     def apply_band(self, x, out):
         """``out += band_off x``: the continuous-loss off-diagonal of a
-        Legendre operator (scipy SpMM on every host backend)."""
+        Legendre operator (the CSR kernel, scipy without the extension)."""
+        if isinstance(self._band, CsrApplyOff):
+            self._band(x, out, 0.0, accumulate=True)
+            return
         if self._band is None:
             self._band = self.op.band_off.astype(self.dtype)
         out += self._band @ x
@@ -248,7 +352,7 @@ class HostBackend:
         factors of ``h lam_j D0_i``. ``h`` and ``ri`` come in fp64 and the
         evaluation runs there."""
         b = self._bufs
-        diagonal_factors(h, ri, self.d_int, self.d_dec, b)
+        self._diagonal_factors(h, ri, b)
         if self._corner is not None:
             c = self._corner
             diagonal_factors(h, ri, *self._corner_diag, c)
@@ -257,17 +361,39 @@ class HostBackend:
                 np.copyto(dst, c[name].reshape(dst.shape))
         return self._cast_factors(b["eD"], b["phi1"], b["phi2"])
 
-    def _ptrs(self, arrays):
-        """ctypes pointers to ``arrays``, memoized by identity for the solve
-        (``data_as`` costs more than a kernel at K = 1). Each entry keeps its
-        array so a recycled ``id`` cannot hit."""
+    def _diagonal_factors(self, h, ri, b):
+        """:func:`~MCEq.solvers.numerics.diagonal_factors` of the operator's
+        diagonals into the buffers ``b``, in the C stage when it is built."""
+        arrays = (self.d_int, self.d_dec, b["eD"], b["phi1"], b["phi2"])
+        k = _kernels()
+        if k is None or not all(a.flags.c_contiguous for a in arrays):
+            diagonal_factors(h, ri, self.d_int, self.d_dec, b)
+            return
+        lane = self._lane
+        lane[0], lane[1] = h, ri
+        k.etd2_diag_factors(
+            b["eD"].shape[0],
+            lane.shape[1],
+            int(self.d_int.ndim == 2),
+            numerics._PHI1_SMALL,
+            numerics._PHI2_SMALL,
+            *self._ptrs((*self._lane_rows, *arrays), POINTER(c_double)),
+            self._threads,
+        )
+
+    def _ptrs(self, arrays, ptr=None):
+        """ctypes pointers of type ``ptr`` (default: the state dtype's) to
+        ``arrays``, memoized by identity for the solve (``data_as`` costs more
+        than a kernel at K = 1). Each entry keeps its array so a recycled
+        ``id`` cannot hit."""
         cache = self._ptr_cache
+        ptr = self._ptr if ptr is None else ptr
         out = []
         for arr in arrays:
-            entry = cache.get(id(arr))
+            entry = cache.get((id(arr), ptr))
             if entry is None or entry[0] is not arr:
-                entry = (arr, arr.ctypes.data_as(self._ptr))
-                cache[id(arr)] = entry
+                entry = (arr, arr.ctypes.data_as(ptr))
+                cache[(id(arr), ptr)] = entry
             out.append(entry[1])
         return out
 
@@ -318,9 +444,17 @@ class HostBackend:
         self._work = self._coupling = None
         self._ptr_cache = {}
         self._apply_off.close()
+        if isinstance(self._band, CsrApplyOff):
+            self._band.close()
 
 
 def numpy_backend(op, dtype=np.float64):
     """Host backend on scipy CSR SpMM."""
     dtype = state_dtype(dtype)
     return HostBackend(op, ScipyApplyOff(op.int_off, op.dec_off, dtype), dtype)
+
+
+def cpu_backend(op, dtype=np.float64):
+    """Host backend on the CSR kernel of :mod:`MCEq.solvers._kernels.etd2`."""
+    dtype = state_dtype(dtype)
+    return HostBackend(op, CsrApplyOff(op.int_off, op.dec_off, dtype), dtype)

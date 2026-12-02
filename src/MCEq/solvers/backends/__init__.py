@@ -9,12 +9,13 @@ import numpy as np
 from MCEq.config import detect
 from MCEq.solvers.backends.accelerate import accelerate_backend
 from MCEq.solvers.backends.cuda import CudaBackend
-from MCEq.solvers.backends.host import numpy_backend
+from MCEq.solvers.backends.host import cpu_backend, numpy_backend
 from MCEq.solvers.backends.mkl import mkl_backend
 
 __all__ = [
     "CudaBackend",
     "accelerate_backend",
+    "cpu_backend",
     "make_backend",
     "mkl_backend",
     "numpy_backend",
@@ -28,6 +29,8 @@ def make_backend(op, kernel, dtype=np.float64, device_id=0, operator_dtype=None)
     name = detect.ALIASES.get(kernel.lower(), kernel.lower())
     if name == "numpy_etd2":
         return numpy_backend(op, dtype)
+    if name == "cpu_etd2":
+        return cpu_backend(op, dtype)
     if name == "mkl_etd2":
         return mkl_backend(op, dtype)
     if name == "accelerate_etd2":

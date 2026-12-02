@@ -408,7 +408,13 @@ def test_resolve_secant_tri_state():
     # apply_off binding, and fp32 is a dtype the backends carry. The fp32
     # combination is pinned end to end by
     # ``test_host_secant_fp32_matches_cuda_fp32``.
-    for kernel in ("numpy_etd2", "mkl_etd2", "accelerate_etd2", "cuda_etd2"):
+    for kernel in (
+        "numpy_etd2",
+        "cpu_etd2",
+        "mkl_etd2",
+        "accelerate_etd2",
+        "cuda_etd2",
+    ):
         assert _resolve_for("auto", kernel) == {"marker": True}
         assert _resolve_for(True, kernel) == {"marker": True}
     # 1D databases and explicit False stay paraxial without building.

@@ -108,6 +108,15 @@ def test_2d_accelerate_matches_numpy(base_config, secant):
     np.testing.assert_allclose(sol_numpy, sol_acc, rtol=1e-10, atol=1e-12)
 
 
+@pytest.mark.parametrize("secant", [False, "require"], ids=["paraxial", "coupled"])
+def test_2d_cpu_matches_numpy(base_config, secant):
+    """The CSR kernels on the 2D stitched matrix match numpy ETD2 to round-off."""
+    sol_numpy = _solve("numpy_etd2", base_config, secant)
+    sol_cpu = _solve("cpu_etd2", base_config, secant)
+    assert np.isfinite(sol_cpu).all()
+    np.testing.assert_allclose(sol_numpy, sol_cpu, rtol=1e-10, atol=1e-12)
+
+
 @pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
 def test_2d_mkl_matches_numpy(base_config):
     """MKL ETD2 on the 2D stitched matrix matches numpy ETD2 to round-off.

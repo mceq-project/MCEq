@@ -3,6 +3,7 @@
 from MCEq.solvers.backends import (
     CudaBackend,
     accelerate_backend,
+    cpu_backend,
     make_backend,
     mkl_backend,
     numpy_backend,
@@ -26,6 +27,7 @@ __all__ = [
     "TangentOperator",
     "TangentSources",
     "accelerate_backend",
+    "cpu_backend",
     "choose_integrator",
     "compile_carousel_schedule",
     "etd2_driver",
