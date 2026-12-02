@@ -22,7 +22,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from MCEq import config
-from MCEq.operators.compiled import coupled_corner
+from MCEq.operators.compiled import PATTERN_SLACK, coupled_corner, mode_pattern
 from MCEq.solvers import numerics
 from MCEq.solvers.numerics import diagonal_factors, left_matmul, step_buffers
 
@@ -31,7 +31,6 @@ __all__ = [
     "CtypesApplyOff",
     "HostBackend",
     "cpu_backend",
-    "mode_pattern",
     "serial_dense_blas",
     "state_dtype",
 ]
@@ -73,59 +72,6 @@ def _kernels():
     return etd2
 
 
-def mode_pattern(mats, n_k):
-    """One CSR pattern for the ``n_k`` diagonal blocks of the sparse
-    matrices ``mats``, each block diagonal over ``n_k`` angular modes of ``N``
-    states (``n_k = 1``: the matrices themselves).
-
-    Returns ``(indptr, indices, values)``: the union of the entries of all
-    matrices and blocks, sorted by row and column (int64, int32), and the
-    values ``(len(mats), n_k, nnz)`` (fp64), zero where an entry is absent.
-    Raises if an entry couples two modes.
-    """
-    dim = mats[0].shape[0]
-    N = dim // n_k
-    canonical = []
-    for m in mats:
-        m = sp.csr_matrix(m, dtype=np.float64)
-        m.sum_duplicates()
-        m.eliminate_zeros()
-        rows = np.repeat(np.arange(dim), np.diff(m.indptr))
-        if n_k > 1 and np.any(rows // N != m.indices // N):
-            raise ValueError("mode_pattern: an entry couples two angular modes")
-        canonical.append(m)
-
-    def block(m, k):
-        lo, hi = m.indptr[k * N], m.indptr[(k + 1) * N]
-        indptr = m.indptr[k * N : (k + 1) * N + 1] - lo
-        return sp.csr_matrix(
-            (m.data[lo:hi], m.indices[lo:hi] - k * N, indptr), shape=(N, N)
-        )
-
-    blocks = [[block(m, k) for k in range(n_k)] for m in canonical]
-    union = sp.csr_matrix((N, N))
-    for b in (b for part in blocks for b in part):
-        union = union + abs(b).sign()
-    union.sum_duplicates()
-    # positions + 1 of the union entries; the elementwise product with a
-    # block keeps exactly the block's entries, in the same order
-    where = sp.csr_matrix(
-        (np.arange(1, union.nnz + 1, dtype=np.float64), union.indices, union.indptr),
-        shape=(N, N),
-    )
-    values = np.zeros((len(mats), n_k, union.nnz))
-    for i, part in enumerate(blocks):
-        for k, b in enumerate(part):
-            pos = where.multiply(abs(b).sign()).tocsr()
-            pos.sum_duplicates()
-            values[i, k, pos.data.astype(np.int64) - 1] = b.data
-    return (
-        np.ascontiguousarray(union.indptr, dtype=np.int64),
-        np.ascontiguousarray(union.indices, dtype=np.int32),
-        values,
-    )
-
-
 #: Nonzeros per row block of :class:`CsrApplyOff`.
 _BLOCK_NNZ = 16384
 
@@ -143,11 +89,15 @@ class CsrApplyOff:
         self._ct = _C_POINTER[self.dtype.type]
         suffix = "f64" if self.dtype == np.float64 else "f32"
         self._fn = getattr(_kernels(), "csr_apply_off_" + suffix)
+        patterns = [mode_pattern([m], n_k, PATTERN_SLACK) for m in (int_off, dec_off)]
+        if None in patterns:
+            n_k = 1
+            patterns = [mode_pattern([m], 1) for m in (int_off, dec_off)]
         self.n_k, self.N = n_k, int_off.shape[0] // n_k
-        csr = []
-        for m in (int_off, dec_off):
-            ptr, ind, (val,) = mode_pattern([m], n_k)
-            csr.append((ptr, ind, np.ascontiguousarray(val, dtype=self.dtype)))
+        csr = [
+            (ptr, ind, np.ascontiguousarray(val, dtype=self.dtype))
+            for ptr, ind, (val,) in patterns
+        ]
         self._csr = csr
         # blocks of states of about _BLOCK_NNZ nonzeros over all modes,
         # balanced by nonzeros + rows

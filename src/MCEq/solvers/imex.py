@@ -13,8 +13,10 @@ import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
 from MCEq import config
+from MCEq.operators.compiled import mode_pattern
 from MCEq.operators.legendre import backward_removal, dense_count
-from MCEq.solvers.backends.host import CsrApplyOff, mode_pattern, serial_dense_blas
+from MCEq.solvers.backends.cuda import CudaSpmm
+from MCEq.solvers.backends.host import CsrApplyOff, serial_dense_blas
 from MCEq.solvers.backends.imex_host import HostLevelKernel
 
 #: ARS(2,2,2) coefficients.
@@ -140,7 +142,7 @@ class ImexOperator:
     def __init__(
         self, int_m, dec_m, band, light, species, n_k=1, mix=None, coupling=None, xp=np
     ):
-        asarray, csr = _device(xp)
+        asarray = _device(xp)[0]
         self.xp, self.n_k = xp, n_k
         self.N = N = int_m.shape[0] // n_k
         d_int = int_m.diagonal() + band.diagonal()
@@ -158,18 +160,19 @@ class ImexOperator:
         self.int_exp = _restrict(int_off, ~stiff, rows)
         self.dec_off = _offdiagonal(dec_m, N, "dec_m")
         self.band_off = _offdiagonal(band, N, "band")
-        self._dev = {
-            name: csr(getattr(self, name))
-            for name in ("int_imp", "int_exp", "dec_off", "band_off")
+
+        def spmm(a, b):
+            """``a x + ri b x`` on the backend: the threaded CSR kernel or the CUDA kernel."""
+            if xp is np:
+                return CsrApplyOff(a, b, n_k=n_k)
+            return CudaSpmm(xp, a, b, np.float64, n_k=n_k)
+
+        empty = sp.csr_matrix(int_m.shape)
+        self._products = {
+            "implicit": spmm(self.int_imp, self.dec_off),
+            "int_exp": spmm(self.int_exp, empty),
+            "band_off": spmm(self.band_off, empty),
         }
-        self._host = None
-        if xp is np:  # the threaded CSR kernel of the ETD2 extension
-            empty = sp.csr_matrix(int_m.shape)
-            self._host = {
-                "implicit": CsrApplyOff(self.int_imp, self.dec_off, n_k=n_k),
-                "int_exp": CsrApplyOff(self.int_exp, empty, n_k=n_k),
-                "band_off": CsrApplyOff(self.band_off, empty, n_k=n_k),
-            }
 
         self.mix = None if mix is None else asarray(mix)
         self.T_P, self.low = None, None
@@ -206,18 +209,8 @@ class ImexOperator:
     def _apply(self, name, xs, ri=0.0, out=None):
         """``name`` applied to ``xs``, or added to ``out``; ``"implicit"`` is ``int_imp + ri dec_off``."""
         flat = xs.reshape(self.n_k * self.N, -1)
-        if self._host is not None:
-            acc = None if out is None else out.reshape(flat.shape)
-            return self._host[name].product(flat, ri, acc).reshape(xs.shape)
-        if name == "implicit":
-            y = self._dev["int_imp"] @ flat + ri * (self._dev["dec_off"] @ flat)
-        else:
-            y = self._dev[name] @ flat
-        y = y.reshape(xs.shape)
-        if out is None:
-            return y
-        out += y
-        return out
+        acc = None if out is None else out.reshape(flat.shape)
+        return self._products[name].product(flat, ri, acc).reshape(xs.shape)
 
     @staticmethod
     def _diagonal(d, xs):
@@ -444,11 +437,14 @@ def gmres(
         for j in range(restart):
             Z[j] = precond(V[j].reshape(shape)).ravel()
             v = apply(Z[j].reshape(shape)).ravel()
+            h = 0.0
             for _ in range(2):  # classical Gram-Schmidt, reorthogonalized
-                h = _dots(V[: j + 1], v, xp)
-                _sub_combination(v, V[: j + 1], h, xp)
-                H[: j + 1, j] += _to_host(h)
-            H[j + 1, j] = float(xp.linalg.norm(v))
+                h_k = _dots(V[: j + 1], v, xp)
+                _sub_combination(v, V[: j + 1], h_k, xp)
+                h = h + h_k
+            # the Hessenberg column and the norm in one transfer
+            col = _to_host(xp.concatenate([h, xp.linalg.norm(v)[None]]))
+            H[: j + 1, j], H[j + 1, j] = col[:-1], col[-1]
             xp.divide(v, H[j + 1, j], out=V[j + 1])
             its += 1
             y = np.linalg.lstsq(H[: j + 2, : j + 1], g[: j + 2], rcond=None)[0]
@@ -481,8 +477,9 @@ class ImexStepper:
     def _solve(self, rhs, c, ri, x0):
         """``(I - c J) x = rhs``, every column scaled to unit norm (the columns are independent systems)."""
         op = self.op
-        scale = op.xp.linalg.norm(rhs.reshape(op.n_k * op.N, -1), axis=0)
-        scale[scale == 0.0] = 1.0
+        xp, cols = op.xp, rhs.reshape(op.n_k * op.N, -1)
+        scale = xp.sqrt((cols * cols).sum(axis=0))
+        scale = xp.where(scale == 0.0, 1.0, scale)
 
         def apply(v):
             out = op.implicit(v, ri)

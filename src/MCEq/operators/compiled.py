@@ -98,6 +98,72 @@ def secant_coupling(sec_ops, schur=False):
     return SimpleNamespace(V=V, Vi=Vi, lam=lam, W=np.ascontiguousarray(W))
 
 
+#: Largest growth of a shared mode pattern over the fullest block
+#: (:func:`mode_pattern`), above which a backend keeps the full CSR.
+PATTERN_SLACK = 0.05
+
+
+def mode_pattern(mats, n_k, slack=None):
+    """One CSR pattern for the ``n_k`` diagonal blocks of the sparse
+    matrices ``mats``, block diagonal over ``n_k`` angular modes of ``N``
+    states (``n_k = 1``: the matrices themselves).
+
+    Returns ``(indptr, indices, values)``: the union of the entries of all
+    matrices and blocks, sorted by row and column (int64, int32), and the
+    values ``(len(mats), n_k, nnz)`` (fp64), zero where a block lacks an
+    entry. With ``slack``, None if an entry couples two modes or the union
+    exceeds the fullest block by more than ``slack``; without, an entry
+    coupling two modes raises.
+    """
+    dim = mats[0].shape[0]
+    N = dim // n_k
+    canonical = []
+    for m in mats:
+        m = sp.csr_matrix(m, dtype=np.float64)
+        m.sum_duplicates()
+        m.eliminate_zeros()
+        if n_k > 1:
+            rows = np.repeat(np.arange(dim), np.diff(m.indptr))
+            if np.any(rows // N != m.indices // N):
+                if slack is not None:
+                    return None
+                raise ValueError("mode_pattern: an entry couples two angular modes")
+        canonical.append(m)
+
+    def block(m, k):
+        lo, hi = m.indptr[k * N], m.indptr[(k + 1) * N]
+        indptr = m.indptr[k * N : (k + 1) * N + 1] - lo
+        return sp.csr_matrix(
+            (m.data[lo:hi], m.indices[lo:hi] - k * N, indptr), shape=(N, N)
+        )
+
+    blocks = [[block(m, k) for k in range(n_k)] for m in canonical]
+    union = sp.csr_matrix((N, N))
+    for b in (b for part in blocks for b in part):
+        union = union + abs(b).sign()
+    union.sum_duplicates()
+    fullest = max(b.nnz for part in blocks for b in part)
+    if slack is not None and union.nnz > (1 + slack) * fullest:
+        return None
+    # positions + 1 of the union entries; the elementwise product with a
+    # block keeps exactly the block's entries, in the same order
+    where = sp.csr_matrix(
+        (np.arange(1, union.nnz + 1, dtype=np.float64), union.indices, union.indptr),
+        shape=(N, N),
+    )
+    values = np.zeros((len(mats), n_k, union.nnz))
+    for i, part in enumerate(blocks):
+        for k, b in enumerate(part):
+            pos = where.multiply(abs(b).sign()).tocsr()
+            pos.sum_duplicates()
+            values[i, k, pos.data.astype(np.int64) - 1] = b.data
+    return (
+        np.ascontiguousarray(union.indptr, dtype=np.int64),
+        np.ascontiguousarray(union.indices, dtype=np.int32),
+        values,
+    )
+
+
 def _permute_csr(off, perm, inv_perm):
     """Symmetric row/column permutation of a CSR matrix that keeps each
     row's nonzeros in their original order."""

@@ -2196,6 +2196,7 @@ def test_cuda_apply_off_mode_blocks(pattern, fp, values):
         d_dec=np.zeros(dim),
         band_off=None,
         layout=SimpleNamespace(coupled=False, n_k=n_k),
+        n_modes=n_k,
     )
     be = cu.CudaBackend(
         op,
@@ -2204,7 +2205,7 @@ def test_cuda_apply_off_mode_blocks(pattern, fp, values):
         None if values is None else (np.float32 if values == 32 else np.float64),
     )
     assert be.value_dtype == (np.float32 if 32 in (fp, values) else np.float64)
-    assert be.n_blk == (1 if pattern == "distinct" else n_k)
+    assert be._off.n_blk == (1 if pattern == "distinct" else n_k)
     # fp32 values under an fp64 state: the values' rounding, no fp32 sums
     tol = 1e-5 if fp == 32 else 1e-6 if values == 32 else 1e-13
     for K in (1, 3, 8, 64):

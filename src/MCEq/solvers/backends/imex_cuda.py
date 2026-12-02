@@ -311,8 +311,10 @@ class CudaLevelKernel:
     def __call__(self, b):
         """Solve for ``b`` ``(N, n_k, K)`` in level order with the step set by :meth:`set_step`."""
         buf = self._buffers(b.shape[2])
+        current, sweep = self.cp.cuda.get_current_stream(), buf["stream"]
         self.cp.copyto(buf["b"], b)
-        self.cp.cuda.get_current_stream().synchronize()
-        buf["graph"].launch(stream=buf["stream"])
-        buf["stream"].synchronize()
+        # ordered on the device: the graph after the copy, the caller after the graph
+        sweep.wait_event(current.record())
+        buf["graph"].launch(stream=sweep)
+        current.wait_event(sweep.record())
         return buf["x"].astype(b.dtype)

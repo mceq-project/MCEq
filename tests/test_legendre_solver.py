@@ -218,7 +218,9 @@ def test_cuda_band_is_uploaded_with_the_operator(system, monkeypatch):
         mode_mix=system.mix,
     )
     be = cuda.CudaBackend(op)
-    assert be.cu_band_off.nnz == op.band_off.nnz
+    assert (
+        be._band.A.nnz * be._band.n_blk >= op.band_off.nnz
+    )  # uploaded with the operator
 
     def no_upload(*args):
         raise AssertionError("CSR upload during a solve")
