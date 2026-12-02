@@ -36,17 +36,29 @@ def _to_host(a):
     return a if isinstance(a, np.ndarray) else a.get()
 
 
-def _offdiagonal(m):
-    """``m`` without its diagonal, CSR, explicit zeros dropped."""
-    m = sp.csr_matrix(m, copy=True)
-    m.setdiag(0)
-    m.eliminate_zeros()
-    return m
+def _rows(m):
+    """Row index of every stored entry of the CSR ``m``."""
+    return np.repeat(np.arange(m.shape[0]), np.diff(m.indptr))
 
 
-def _restrict(m, keep):
-    """CSR of the entries of ``m`` (COO) where ``keep``."""
-    return sp.csr_matrix((m.data[keep], (m.row[keep], m.col[keep])), shape=m.shape)
+def _restrict(m, keep, rows=None):
+    """CSR of the entries of the CSR ``m`` where ``keep``, in their order."""
+    rows = _rows(m) if rows is None else rows
+    indptr = np.zeros(m.shape[0] + 1, dtype=np.int64)
+    np.cumsum(np.bincount(rows[keep], minlength=m.shape[0]), out=indptr[1:])
+    return sp.csr_matrix((m.data[keep], m.indices[keep], indptr), shape=m.shape)
+
+
+def _offdiagonal(m, N, name):
+    """``m`` without its diagonal and explicit zeros, CSR with sorted indices;
+    raises if an entry couples two of the ``N``-state mode blocks."""
+    m = sp.csr_matrix(m)
+    if not m.has_sorted_indices:
+        m = m.sorted_indices()
+    rows = _rows(m)
+    if np.any(rows // N != m.indices // N):
+        raise ValueError(f"ImexOperator: {name} couples the angular modes")
+    return _restrict(m, (rows != m.indices) & (m.data != 0), rows)
 
 
 def _inverse(K, xp):
@@ -96,20 +108,17 @@ class ImexOperator:
         self.d_int = asarray(d_int.reshape(n_k, N))
         self.d_dec = asarray(dec_m.diagonal().reshape(n_k, N))
 
-        for name, m in (("int_m", int_m), ("dec_m", dec_m), ("band", band)):
-            c = sp.coo_matrix(m)
-            if np.any(c.row // N != c.col // N):
-                raise ValueError(f"ImexOperator: {name} couples the angular modes")
-        int_off = _offdiagonal(int_m).tocoo()
+        int_off = _offdiagonal(int_m, N, "int_m")
         # implicit: transfers inside a species (continuous losses, redistribution) and inside the light sector
-        r, c = int_off.row % N, int_off.col % N
+        rows = _rows(int_off)
+        r, c = rows % N, int_off.indices % N
         species = np.asarray(species)
         light = np.asarray(light, dtype=bool)
         stiff = (species[r] == species[c]) | (light[r] & light[c])
-        self.int_imp = _restrict(int_off, stiff)
-        self.int_exp = _restrict(int_off, ~stiff)
-        self.dec_off = _offdiagonal(dec_m)
-        self.band_off = _offdiagonal(band)
+        self.int_imp = _restrict(int_off, stiff, rows)
+        self.int_exp = _restrict(int_off, ~stiff, rows)
+        self.dec_off = _offdiagonal(dec_m, N, "dec_m")
+        self.band_off = _offdiagonal(band, N, "band")
         self._dev = {
             name: csr(getattr(self, name))
             for name in ("int_imp", "int_exp", "dec_off", "band_off")
@@ -189,14 +198,44 @@ class ImexOperator:
         Returns ``(rows, cols, values)``: the union of the parts' entries over all mode blocks, sorted by
         ``(row, col)``, and their values ``(len(names), nnz, n_k)``.
         """
-        N = self.N
-        coos = [getattr(self, name).tocoo() for name in names]
-        keys = [(m.row % N) * N + (m.col % N) for m in coos]
-        uniq = np.unique(np.concatenate(keys))
-        values = np.zeros((len(names), len(uniq), self.n_k))
-        for k, (m, key) in enumerate(zip(coos, keys)):
-            values[k, np.searchsorted(uniq, key), m.row // N] = m.data
-        return uniq // N, uniq % N, values
+        N, n_k = self.N, self.n_k
+
+        def block(m, k):
+            """Mode block ``k`` of the CSR ``m`` (no entry leaves its block), canonical."""
+            lo, hi = m.indptr[k * N], m.indptr[(k + 1) * N]
+            b = sp.csr_matrix(
+                (
+                    m.data[lo:hi],
+                    m.indices[lo:hi] - k * N,
+                    m.indptr[k * N : (k + 1) * N + 1] - lo,
+                ),
+                shape=(N, N),
+            )
+            b.sum_duplicates()
+            b.eliminate_zeros()
+            return b
+
+        blocks = [[block(getattr(self, name), k) for k in range(n_k)] for name in names]
+        union = sp.csr_matrix((N, N))
+        for b in (b for part in blocks for b in part):
+            union = union + abs(b).sign()
+        union.sum_duplicates()
+        # positions + 1 of the union entries; the elementwise product with a block keeps the block's entries in order
+        where = sp.csr_matrix(
+            (
+                np.arange(1, union.nnz + 1, dtype=np.float64),
+                union.indices,
+                union.indptr,
+            ),
+            shape=(N, N),
+        )
+        values = np.zeros((len(names), union.nnz, n_k))
+        for i, part in enumerate(blocks):
+            for k, b in enumerate(part):
+                pos = where.multiply(abs(b).sign()).tocsr()
+                pos.sum_duplicates()
+                values[i, pos.data.astype(np.int64) - 1, k] = b.data
+        return _rows(union), union.indices, values
 
 
 class TangentSources:
@@ -219,7 +258,7 @@ class TangentSources:
         self.groups = int(getattr(tangent, "groups", 1))
         self.width = 1 + self.n * (2 if self.curvature else 1) + int(tangent.extra)
         self.dim = op.n_k * op.N
-        offs = [_offdiagonal(m) for m in mats]
+        offs = [_offdiagonal(m, op.N, "tangent") for m in mats]
         self.diagonal = asarray(
             np.stack([m.diagonal() for m in mats], axis=1)
         )  # (dim, n)
@@ -285,11 +324,11 @@ class LevelSweep:
         def lower(rows, cols, *values):
             """Entries from earlier levels in level order: ``(indptr, cols, *values)``."""
             r, c = self.inv_perm[rows], self.inv_perm[cols]
-            keep = lvl[c] < lvl[r]
-            order = np.lexsort((c[keep], r[keep]))
-            r, c = r[keep][order], c[keep][order]
+            keep = np.flatnonzero(lvl[c] < lvl[r])
+            idx = keep[np.lexsort((c[keep], r[keep]))]
+            r, c = r[idx], c[idx]
             indptr = np.searchsorted(r, np.arange(N + 1))
-            return (indptr, c, *(asarray(v[keep][order]) for v in values))
+            return (indptr, c, *(asarray(v[idx]) for v in values))
 
         # the mixed group (EM/lepton transfers + decays) and the band, which keeps the direction
         self._mixed = lower(rows, cols, va, vd)
