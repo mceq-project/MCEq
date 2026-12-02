@@ -252,8 +252,10 @@ generic_losses_all_charged = True
 #: the group: all muon losses continuous (``continuous_losses/<medium>/total``).
 muon_loss_split = True
 
-#: Treat radiation (bremsstrahlung) as continuous loss, disable if explicit
-#: electromagnetic cross sections available
+#: Include radiative losses (bremsstrahlung, pair production, photonuclear) in
+#: the continuous-loss band. False: the band carries ionization only, for runs
+#: with explicit electromagnetic cross sections. ``enable_energy_loss = False``
+#: removes the band.
 enable_cont_rad_loss = True
 
 #: Fall-back to air production matrices if medium not included in data file
