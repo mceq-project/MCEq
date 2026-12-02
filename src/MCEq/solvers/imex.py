@@ -61,23 +61,62 @@ def _offdiagonal(m, N, name):
     return _restrict(m, (rows != m.indices) & (m.data != 0), rows)
 
 
+_POOL = None
+
+
+def _parallel(fn, n, grain=1):
+    """``fn(lo, hi)`` over ``config.threads`` slices of ``range(n)`` (at least ``grain`` each) on a persistent
+    thread pool, for numpy calls that release the GIL; idle pool threads block instead of spinning."""
+    global _POOL
+    t = max(1, min(int(config.threads), n // grain))
+    if t == 1:
+        fn(0, n)
+        return
+    if _POOL is None or _POOL._max_workers < t:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _POOL = ThreadPoolExecutor(t)
+    edges = np.linspace(0, n, t + 1).astype(int)
+    list(_POOL.map(lambda i: fn(edges[i], edges[i + 1]), range(t)))
+
+
 def _inverse(K, xp):
-    """Inverses of the stacked matrices ``K``; on the host in ``config.threads``
-    slices on a thread pool (LAPACK releases the GIL)."""
-    n = max(1, min(int(config.threads), len(K)))
-    if xp is not np or n == 1:
+    """Inverses of the stacked matrices ``K``, on the host in slices on the thread pool."""
+    if xp is not np:
         return xp.linalg.inv(K)
-    from concurrent.futures import ThreadPoolExecutor
-
     out = np.empty_like(K)
-    edges = np.linspace(0, len(K), n + 1).astype(int)
 
-    def part(i):
-        out[edges[i] : edges[i + 1]] = np.linalg.inv(K[edges[i] : edges[i + 1]])
+    def part(a, b):
+        out[a:b] = np.linalg.inv(K[a:b])
 
-    with ThreadPoolExecutor(n) as pool:
-        list(pool.map(part, range(n)))
+    _parallel(part, len(K))
     return out
+
+
+def _dots(V, v, xp):
+    """``V @ v``, on the host summed over column slices."""
+    if xp is not np:
+        return V @ v
+    parts = np.zeros((max(1, int(config.threads)), len(V)))
+    slot = iter(range(len(parts)))
+
+    def part(a, b):
+        parts[next(slot)] = V[:, a:b] @ v[a:b]
+
+    _parallel(part, v.size, 1 << 16)
+    return parts.sum(axis=0)
+
+
+def _sub_combination(v, V, h, xp):
+    """``v -= V.T @ h`` in place, on the host over column slices."""
+    if xp is not np:
+        v -= V.T @ h
+        return
+
+    def part(a, b):
+        v[a:b] -= h @ V[:, a:b]
+
+    _parallel(part, v.size, 1 << 16)
 
 
 class ImexOperator:
@@ -149,9 +188,19 @@ class ImexOperator:
         return xs
 
     def _mixed(self, y):
-        if self.mix is not None:
-            n_D = self.mix.shape[0]
+        """The backward-removal mixing of the leading modes of ``y``, in place."""
+        if self.mix is None:
+            return y
+        n_D = self.mix.shape[0]
+        if self.xp is not np:
             y[:n_D] = self.xp.tensordot(self.mix, y[:n_D], axes=1)
+            return y
+        lead = y[:n_D].reshape(n_D, -1)
+
+        def part(a, b):
+            lead[:, a:b] = self.mix @ lead[:, a:b]
+
+        _parallel(part, lead.shape[1], 1 << 10)
         return y
 
     def _apply(self, name, xs, ri=0.0, out=None):
@@ -431,8 +480,8 @@ def gmres(
             Z[j] = precond(V[j].reshape(shape)).ravel()
             v = apply(Z[j].reshape(shape)).ravel()
             for _ in range(2):  # classical Gram-Schmidt, reorthogonalized
-                h = V[: j + 1] @ v
-                v -= V[: j + 1].T @ h
+                h = _dots(V[: j + 1], v, xp)
+                _sub_combination(v, V[: j + 1], h, xp)
                 H[: j + 1, j] += _to_host(h)
             H[j + 1, j] = float(xp.linalg.norm(v))
             xp.divide(v, H[j + 1, j], out=V[j + 1])
