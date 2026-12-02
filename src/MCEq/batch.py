@@ -20,6 +20,17 @@ __all__ = [
     "resolve_dtype",
 ]
 
+
+def _default_carousel_K(K):
+    """Pipeline width of :meth:`BatchSolver.solve_batch` for ``K`` paths when
+    none is given. CPU: ``min(K // 2, 16)``; wider steps leave more lanes idle
+    than the multi-column product saves. CUDA: the largest power of two up to
+    ``K / 4``, at most 64, the widest tuned SpMM kernel."""
+    if config.kernel_config == "cuda_etd2":
+        return 1 << min(6, max(0, (K // 4).bit_length() - 1))
+    return max(1, min(K // 2, 16))
+
+
 # Run instance shared with forked path workers (inherited, not pickled).
 _PATH_WORKER_MCEQ = None
 
@@ -376,7 +387,8 @@ class BatchSolver:
           grid_var (str): only ``"X"`` is supported.
           dtype (np.float32 | np.float64 | None): precision of the state
             buffers, default as in :meth:`solve`.
-          carousel_K (int | None): pipeline width, default ``min(K, 128)``.
+          carousel_K (int | None): pipeline width, default
+            :func:`_default_carousel_K`.
           path_workers (int): fork-pool size for building the paths; not with
             ``density_model`` conditions.
           X_start, eps, dX_max, dX_min, fd_span: path parameters as in :meth:`solve`.
@@ -494,9 +506,9 @@ class BatchSolver:
         else:
             if tangent is not None:
                 raise ValueError("solve_batch: tangent columns need one shared path")
-            K_pipe = max(
-                1, min(int(min(K, 128) if carousel_K is None else carousel_K), K)
-            )
+            if carousel_K is None:
+                carousel_K = _default_carousel_K(K)
+            K_pipe = max(1, min(int(carousel_K), K))
             slots, T = schedule_lpt(nsteps_per_col, K_pipe)
             dX_c, ri_c, phi_init, sched = compile_carousel_schedule(
                 paths, slots, T, phi0_mat.shape[0], phi0_mat

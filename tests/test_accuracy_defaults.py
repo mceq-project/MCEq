@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from MCEq import config
+from MCEq import batch, config
 from MCEq.batch import resolve_dtype
 from MCEq.core import MCEqRun
 from MCEq.operators.matrix_builder import MatrixBuilder
@@ -152,3 +152,16 @@ def test_sparse_assembly_matches_dense_blocks(twod):
     np.testing.assert_array_equal(result.toarray(), expected)
     assert result.has_canonical_format
     assert not np.any(result.data == 0)
+
+
+@pytest.mark.parametrize(
+    "kernel, widths",
+    [
+        ("mkl_etd2", {1: 1, 4: 2, 31: 15, 64: 16, 256: 16}),
+        ("cuda_etd2", {1: 1, 4: 1, 32: 8, 64: 16, 255: 32, 256: 64, 1024: 64}),
+    ],
+)
+def test_default_carousel_width(monkeypatch, kernel, widths):
+    """Default pipeline width of the carousel per backend and batch size."""
+    monkeypatch.setattr(batch, "config", SimpleNamespace(kernel_config=kernel))
+    assert {K: batch._default_carousel_K(K) for K in widths} == widths
