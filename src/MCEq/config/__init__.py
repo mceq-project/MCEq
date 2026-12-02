@@ -129,17 +129,13 @@ e_max = 1e11
 enable_em = False
 
 #: ETD2RK kernel implementation. Choices:
-#:   "auto"            — MKL if installed, else the compiled CPU kernels
-#:                       (CUDA only on request).
-#:   "cpu_etd2"        — MCEq's compiled multithreaded CSR kernels (every
-#:                       platform; OpenMP threads on Linux, GCD on macOS).
-#:   "numpy_etd2"      — pure-numpy ETD2RK (always available).
-#:   "accelerate_etd2" — Apple Accelerate-backed ETD2RK (macOS only).
-#:   "mkl_etd2"        — Intel MKL-backed ETD2RK (Linux/Windows; faster
-#:                       sparse SpMV than numpy on multi-core CPUs).
-#:   "cuda_etd2"       — NVIDIA cuSPARSE-backed ETD2RK (requires cupy and
-#:                       a CUDA-capable GPU; recommended for large state
-#:                       vectors and many solve() calls).
+#:   "auto"      — the compiled CPU kernels (CUDA only on request).
+#:   "cpu_etd2"  — MCEq's compiled multithreaded CSR kernels (every platform;
+#:                 OpenMP threads on Linux, GCD on macOS).
+#:   "cuda_etd2" — NVIDIA cuSPARSE-backed ETD2RK (requires cupy and a
+#:                 CUDA-capable GPU; recommended for large state vectors and
+#:                 many solve() calls).
+#: The v1 names "numpy", "mkl" and "accelerate" select "cpu_etd2".
 _kernel_config_request = "auto"
 
 #: Select CUDA device ID if you have multiple GPUs
@@ -167,7 +163,7 @@ def _available_cpus():
 
 
 def _default_threads():
-    """BLAS threads to use: an explicit thread count in the environment,
+    """Solver and BLAS threads to use: an explicit thread count in the environment,
     else ``min(16, cpus)`` over the CPUs this process may run on.
     """
     for var in ("MKL_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
@@ -177,8 +173,9 @@ def _default_threads():
     return min(16, _available_cpus())
 
 
-#: BLAS thread count; change with ``MCEq.config.set_mkl_threads(n)``.
-mkl_threads = _default_threads()
+#: Thread count of the CPU kernels and the BLAS pools; change with
+#: ``MCEq.config.set_threads(n)``.
+threads = _default_threads()
 
 # =========================================================================
 # Advanced settings
@@ -413,18 +410,12 @@ standard_particles += [-pid for pid in standard_particles]
 #: append 221, 223, 333, if eta, omega and phi needed directly
 standard_particles += [22, 111, 130, 310]  #: , 221, 223, 333]
 
-#: Loaded ``libmkl_rt`` handle, or None until :func:`load_mkl` loads it.
-mkl = None
-
 # Platform probes resolve on first read through __getattr__ (see detect.py)
 # and are then cached as module attributes.
 
 _LAZY = {
-    "has_mkl": lambda: detect.has_mkl(),
     "has_cuda": lambda: detect.has_cuda(),
-    "has_accelerate": lambda: detect.has_accelerate(),
     "has_cpu_kernels": lambda: detect.has_cpu_kernels(),
-    "mkl_path": lambda: detect.mkl_library_path(),
     "kernel_config": lambda: detect.resolve_kernel(_kernel_config_request),
     "pf": lambda: platform.platform(),
     "prefix": lambda: pathlib.Path(sys.prefix),
@@ -444,17 +435,6 @@ def __dir__():
     return sorted(set(globals()) | set(_LAZY))
 
 
-def load_mkl():
-    """Load ``libmkl_rt`` once if it is installed; return the handle or None."""
-    global mkl
-    if mkl is None and detect.has_mkl():
-        from ctypes import cdll
-
-        # The Windows loader on Python 3.10/3.11 does not accept a Path.
-        mkl = cdll.LoadLibrary(os.fspath(detect.mkl_library_path()))
-    return mkl
-
-
 #: Environment variables every BLAS MCEq can reach reads when it loads.
 _THREAD_ENV = (
     "OMP_NUM_THREADS",
@@ -471,22 +451,19 @@ def _publish_thread_env(nthreads):
         os.environ[var] = str(nthreads)
 
 
-#: Handle of the process-wide BLAS limit, kept alive by :func:`set_mkl_threads`.
+#: Handle of the process-wide BLAS limit, kept alive by :func:`set_threads`.
 _blas_limiter = None
 
 
-def set_mkl_threads(nthreads):
-    """Set the thread count of MKL and, with threadpoolctl, every other loaded BLAS pool.
+def set_threads(nthreads):
+    """Set the thread count of the CPU kernels and, with threadpoolctl, of every
+    loaded BLAS pool.
 
     Also sets the thread environment variables for BLAS libraries loaded later.
     """
-    global mkl_threads
-    from ctypes import byref, c_int
+    global threads, _blas_limiter
 
-    mkl_threads = nthreads
-    if load_mkl() is not None:
-        mkl.mkl_set_num_threads(byref(c_int(nthreads)))
-    global _blas_limiter
+    threads = nthreads
     _publish_thread_env(nthreads)
 
     try:
@@ -494,8 +471,8 @@ def set_mkl_threads(nthreads):
     except ImportError:
         if debug_level >= 2:
             print(
-                "threadpoolctl is not installed; only MKL's pool is limited, and "
-                "the dense secant GEMMs may contend on a many-core host."
+                "threadpoolctl is not installed; the BLAS pools are not limited, "
+                "and the dense secant GEMMs may contend on a many-core host."
             )
     else:
         # Retain the limiter so a later call can unregister it. It applies to
@@ -508,9 +485,12 @@ def set_mkl_threads(nthreads):
         print(f"BLAS threads limited to {nthreads}")
 
 
-# Only the environment is published at import: the dlopen and the threadpoolctl
-# pass happen on the first explicit set_mkl_threads, or never.
-_publish_thread_env(mkl_threads)
+#: Alias of :func:`set_threads`.
+set_mkl_threads = set_threads
+
+# Only the environment is published at import: the threadpoolctl pass happens
+# on the first explicit set_threads, or never.
+_publish_thread_env(threads)
 
 
 #: Use the EM database's energy grid and skip hadronic interaction and decay

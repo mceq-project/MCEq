@@ -2,8 +2,8 @@
  *
  * One macro body per stage, instantiated at fp64 and fp32, so the two
  * precisions cannot drift apart. Pure loop kernels with no sparse-backend
- * dependency: the same compiled module serves the scipy, MKL and Accelerate
- * bindings of MCEq.solvers.backends.host on Mac, Linux and Windows.
+ * dependency; MCEq.solvers.backends.host calls them on Mac, Linux and
+ * Windows.
  *
  * Layout: the state is the row-major (dim, K) plane of
  * MCEq.solvers.etd2.etd2_driver, so the lane axis is contiguous and the

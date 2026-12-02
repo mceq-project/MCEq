@@ -1,1 +1,1 @@
-"""Compiled extensions of the solvers: fused ETD2 stages (``etd2``) and the Accelerate SpMM (``spacc``, macOS)."""
+"""Compiled extension of the solvers: the ETD2 step stages (``etd2``)."""
