@@ -386,9 +386,9 @@ def test_host_solves_without_the_c_extension(toy_solver_problem, K):
     ``MCEq.solvers._kernels.etd2`` is a compiled extension; before the step stages
     moved into it the host backend was pure numpy, and a tree that has not
     been built must not lose the solver entirely. Runs the same solve twice
-    in subprocesses, once with the extension blocked at import, and requires
-    the two to agree to the bit -- the fallback lowers the same expressions
-    from the same table.
+    in subprocesses, once with the extension blocked at import. The fallback
+    lowers the same expressions from the same table; the two agree to
+    rounding, since numpy's SIMD exp and libm's exp may differ in the last bit.
     """
     import subprocess
     import sys
@@ -429,10 +429,7 @@ sys.stdout.buffer.write(np.ascontiguousarray(sol, dtype=np.float64).tobytes())
 
     assert out[0].size == 40 * K
     assert np.all(np.isfinite(out[1]))
-    assert np.array_equal(out[0], out[1]), (
-        "the numpy fallback does not reproduce the C stages bitwise; max rel "
-        f"{np.max(np.abs(out[1] - out[0]) / np.abs(out[0])):.3e}"
-    )
+    np.testing.assert_allclose(out[1], out[0], rtol=1e-12, atol=0)
 
 
 def test_solve_etd2_numpy_runs(toy_solver_problem):
@@ -2651,7 +2648,8 @@ def test_csr_apply_off_matches_scipy(monkeypatch, dtype, K, threads, per_lane):
 @pytest.mark.parametrize("shape", ["shared", "lanes", "lane_diagonals"])
 def test_c_diag_factors_match_numpy(monkeypatch, shape):
     """The C diagonal factors equal :func:`MCEq.solvers.numerics.diagonal_factors`
-    bit for bit across both Taylor branches, with a lane at ``h == 0``."""
+    up to the last bit of exp (libm vs numpy's SIMD exp) across both Taylor
+    branches, with a lane at ``h == 0``."""
 
     from MCEq.solvers import numerics
     from MCEq.solvers.backends.host import HostBackend
@@ -2677,4 +2675,4 @@ def test_c_diag_factors_match_numpy(monkeypatch, shape):
     got = numerics.step_buffers(bshape)
     be._diagonal_factors(h, ri, got)
     for name in ("eD", "phi1", "phi2"):
-        np.testing.assert_array_equal(got[name], ref[name])
+        np.testing.assert_allclose(got[name], ref[name], rtol=5e-16, atol=0)
