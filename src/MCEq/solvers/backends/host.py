@@ -1,12 +1,12 @@
-"""The host backend: numpy elementwise kernels, C step stages, BLAS GEMMs.
+"""The host backend: compiled C step stages and BLAS GEMMs.
 
 :class:`HostBackend` executes every stage of
-:func:`MCEq.solvers.etd2.etd2_driver` on host arrays and delegates the
-off-diagonal SpMM to an ``apply_off`` binding: scipy (:class:`ScipyApplyOff`),
-MKL (:mod:`MCEq.solvers.backends.mkl`) or Apple Accelerate
-(:mod:`MCEq.solvers.backends.accelerate`). The predictor and the corrector run
-in C (:mod:`MCEq.solvers._kernels.etd2`), with the numpy lowering of
-:mod:`MCEq.solvers.numerics` as the fallback.
+:func:`MCEq.solvers.etd2.etd2_driver` on host arrays. The off-diagonal SpMM
+is the CSR kernel of :mod:`MCEq.solvers._kernels.etd2` (:class:`CsrApplyOff`)
+or Intel MKL (:mod:`MCEq.solvers.backends.mkl`, on :class:`CtypesApplyOff`).
+The loss band of Legendre operators, the diagonal factors, the predictor and
+the corrector run in the compiled kernels on ``config.threads`` workers; the
+Legendre mode mixing is a dense BLAS GEMM.
 
 Precision rule of every backend: the diagonals and the phi factors are
 evaluated in fp64 and cast once to the state dtype; the state, the scratch
@@ -15,27 +15,19 @@ the driver solves for ``s * phi`` with ``s`` a power of two
 (:func:`MCEq.solvers.etd2._fp32_scale`).
 """
 
-from ctypes import POINTER, c_double, c_float
+from ctypes import POINTER, c_double, c_float, c_int, c_longlong
 
 import numpy as np
+import scipy.sparse as sp
 
+from MCEq import config
 from MCEq.operators.compiled import coupled_corner
 from MCEq.solvers import numerics
-from MCEq.solvers.numerics import (
-    diagonal_factors,
-    left_matmul,
-    step_buffers,
-)
+from MCEq.solvers.numerics import diagonal_factors, left_matmul, step_buffers
 
-__all__ = [
-    "CtypesApplyOff",
-    "HostBackend",
-    "ScipyApplyOff",
-    "numpy_backend",
-    "state_dtype",
-]
+__all__ = ["CsrApplyOff", "CtypesApplyOff", "HostBackend", "cpu_backend", "state_dtype"]
 
-#: ctypes pointer type per state dtype, for the fused C stages.
+#: ctypes pointer type per state dtype.
 _C_POINTER = {np.float64: POINTER(c_double), np.float32: POINTER(c_float)}
 
 #: ctypes scalar per state dtype, for the sparse-library pointer arguments.
@@ -50,28 +42,96 @@ def state_dtype(dtype):
     return dtype
 
 
-class ScipyApplyOff:
-    """``out = int_off x + ri dec_off x`` through scipy CSR SpMM, with the
-    operator stored in the state ``dtype``."""
+def _kernels():
+    """The compiled stage module, imported on first use."""
+    from MCEq.solvers._kernels import etd2
 
-    name = "numpy"
+    return etd2
+
+
+#: Nonzeros per row block of :class:`CsrApplyOff`.
+_BLOCK_NNZ = 16384
+
+
+class CsrApplyOff:
+    """``out = int_off x + ri dec_off x`` in one pass of the ``csr_apply_off``
+    kernel over the C-contiguous ``(dim, K)`` buffers of the driver, on
+    ``config.threads`` workers; with ``accumulate`` the result is added
+    to ``out``. The operators are cast to ``dtype`` once."""
+
+    name = "cpu"
 
     def __init__(self, int_off, dec_off, dtype=np.float64):
-        self.int_off, self.dec_off = (
-            m.astype(dtype, copy=False) for m in (int_off, dec_off)
-        )
+        self.dtype = np.dtype(dtype)
+        self._ct = _C_POINTER[self.dtype.type]
+        suffix = "f64" if self.dtype == np.float64 else "f32"
+        self._fn = getattr(_kernels(), "csr_apply_off_" + suffix)
+        csr = []
+        for m in (int_off, dec_off):
+            m = sp.csr_matrix(m, dtype=self.dtype)
+            m.sum_duplicates()
+            csr.append(
+                (
+                    np.ascontiguousarray(m.indptr, dtype=np.int64),
+                    np.ascontiguousarray(m.indices, dtype=np.int32),
+                    np.ascontiguousarray(m.data, dtype=self.dtype),
+                )
+            )
+        self._csr = csr
+        # row blocks of about _BLOCK_NNZ nonzeros, balanced by nonzeros + rows
+        dim = int_off.shape[0]
+        work = csr[0][0] + csr[1][0] + np.arange(dim + 1)
+        nblk = int(min(dim, max(256, work[-1] // _BLOCK_NNZ)))
+        blk = np.searchsorted(work, np.linspace(0, work[-1], nblk + 1))
+        blk[0], blk[-1] = 0, dim
+        self._blk = np.unique(blk).astype(np.intc)
+        self._mats = [self._blk.size - 1, self._blk.ctypes.data_as(POINTER(c_int))]
+        for ptr, ind, val in csr:
+            self._mats += [
+                ptr.ctypes.data_as(POINTER(c_longlong)),
+                ind.ctypes.data_as(POINTER(c_int)),
+                val.ctypes.data_as(self._ct),
+            ]
+        self._ptrs = {}
 
     def bind(self, dim, K, nsteps):
-        pass
+        self.K = K
+        self.threads = max(1, int(config.threads))
+        self._ptrs = {}
+        self._ri = np.zeros(K, dtype=self.dtype)
+        self._ri_p = self._ri.ctypes.data_as(self._ct)
 
-    def __call__(self, x, out, ri):
-        np.copyto(out, self.int_off.dot(x))
-        ri_dec = self.dec_off.dot(x)
-        ri_dec *= ri  # scalar, or (K,) broadcast over the lane axis
-        np.add(out, ri_dec, out=out)
+    def _ptr(self, arr):
+        """ctypes pointer of a driver buffer, memoized with the array."""
+        entry = self._ptrs.get(id(arr))
+        if entry is None or entry[0] is not arr:
+            if not arr.flags.c_contiguous:
+                raise ValueError("CsrApplyOff: buffers must be C-contiguous")
+            entry = self._ptrs[id(arr)] = (arr, arr.ctypes.data_as(self._ct))
+        return entry[1]
+
+    def __call__(self, x, out, ri, accumulate=False):
+        per_lane = np.ndim(ri) > 0
+        if per_lane:
+            np.copyto(self._ri, ri)
+        else:
+            self._ri[0] = ri
+        nblk, blk, *mats = self._mats
+        self._fn(
+            nblk,
+            blk,
+            self.K,
+            *mats,
+            self._ri_p,
+            int(per_lane),
+            int(accumulate),
+            self._ptr(x),
+            self._ptr(out),
+            self.threads,
+        )
 
     def close(self):
-        pass
+        self._ptrs = {}
 
 
 class CtypesApplyOff:
@@ -131,24 +191,6 @@ class CtypesApplyOff:
                 m.close()
 
 
-def _fused_stages(dtype):
-    """The C predictor / corrector of :mod:`MCEq.solvers._kernels.etd2` at
-    ``dtype``, or ``None`` when the extension is not built."""
-    try:
-        from MCEq.solvers._kernels.etd2 import (
-            etd2_corrector_f32,
-            etd2_corrector_f64,
-            etd2_predictor_f32,
-            etd2_predictor_f64,
-        )
-    except ImportError:
-        return None
-
-    if dtype is np.float64:
-        return etd2_predictor_f64, etd2_corrector_f64
-    return etd2_predictor_f32, etd2_corrector_f32
-
-
 class HostBackend:
     """Stage execution on host arrays for
     :func:`MCEq.solvers.etd2.etd2_driver`.
@@ -182,7 +224,7 @@ class HostBackend:
         self._dim, self._K, self._per_lane = dim, K, per_lane
         shape = (dim, K) if per_lane else (dim,)
         # dropped first, so two generations of scratch never coexist
-        self._bufs = self._corner = self._factors = self._work = None
+        self._bufs = self._corner = self._factors = None
         self._ptr_cache = {}
         self._bufs = step_buffers(shape)
         lay = self.op.layout
@@ -191,16 +233,24 @@ class HostBackend:
             n_c = lay.n_P * lay.n_g
             self._corner = step_buffers((n_c, K) if per_lane else (n_c,))
             self._corner_diag = tuple(d.ravel() for d in self.op.exact_slot_diagonals)
-        stages = _fused_stages(self.dtype)
-        self._predict, self._correct = stages or (None, None)
+        sfx = "f64" if fp64 else "f32"
+        k = _kernels()
+        self._predict = getattr(k, "etd2_predictor_" + sfx)
+        self._correct = getattr(k, "etd2_corrector_" + sfx)
         self._ptr = _C_POINTER[self.dtype]
-        # scratch for the numpy lowering
-        self._work = None if stages else np.empty((dim, K), dtype=self.dtype)
         # landing buffers for the cast of the fp64 factors (None at fp64)
         self._factors = (
             None if fp64 else tuple(np.empty(shape, dtype=self.dtype) for _ in range(3))
         )
+        self._lane = np.empty((2, K if per_lane else 1))
+        self._lane_rows = tuple(self._lane)
+        self._threads = max(1, int(config.threads))
         self._apply_off.bind(dim, K, nsteps)
+        if self.op.band_off is not None:
+            if self._band is None:
+                empty = sp.csr_matrix(self.op.band_off.shape)
+                self._band = CsrApplyOff(self.op.band_off, empty, self.dtype)
+            self._band.bind(dim, K, nsteps)
 
     def coupling(self):
         """``W, V, Vi`` of the compiled operator in the state dtype."""
@@ -219,10 +269,8 @@ class HostBackend:
 
     def apply_band(self, x, out):
         """``out += band_off x``: the continuous-loss off-diagonal of a
-        Legendre operator (scipy SpMM on every host backend)."""
-        if self._band is None:
-            self._band = self.op.band_off.astype(self.dtype)
-        out += self._band @ x
+        Legendre operator."""
+        self._band(x, out, 0.0, accumulate=True)
 
     def scale_diagonals(self, s):
         """Diagonals ``s d_int``, ``s d_dec`` of the column-scaled operator,
@@ -248,7 +296,7 @@ class HostBackend:
         factors of ``h lam_j D0_i``. ``h`` and ``ri`` come in fp64 and the
         evaluation runs there."""
         b = self._bufs
-        diagonal_factors(h, ri, self.d_int, self.d_dec, b)
+        self._diagonal_factors(h, ri, b)
         if self._corner is not None:
             c = self._corner
             diagonal_factors(h, ri, *self._corner_diag, c)
@@ -257,32 +305,43 @@ class HostBackend:
                 np.copyto(dst, c[name].reshape(dst.shape))
         return self._cast_factors(b["eD"], b["phi1"], b["phi2"])
 
-    def _ptrs(self, arrays):
-        """ctypes pointers to ``arrays``, memoized by identity for the solve
-        (``data_as`` costs more than a kernel at K = 1). Each entry keeps its
-        array so a recycled ``id`` cannot hit."""
+    def _diagonal_factors(self, h, ri, b):
+        """:func:`~MCEq.solvers.numerics.diagonal_factors` of the operator's
+        diagonals into the buffers ``b``, in the C stage."""
+        arrays = (self.d_int, self.d_dec, b["eD"], b["phi1"], b["phi2"])
+        if not all(a.flags.c_contiguous for a in arrays):
+            diagonal_factors(h, ri, self.d_int, self.d_dec, b)
+            return
+        lane = self._lane
+        lane[0], lane[1] = h, ri
+        _kernels().etd2_diag_factors(
+            b["eD"].shape[0],
+            lane.shape[1],
+            int(self.d_int.ndim == 2),
+            numerics._PHI1_SMALL,
+            numerics._PHI2_SMALL,
+            *self._ptrs((*self._lane_rows, *arrays), POINTER(c_double)),
+            self._threads,
+        )
+
+    def _ptrs(self, arrays, ptr=None):
+        """ctypes pointers of type ``ptr`` (default: the state dtype's) to
+        ``arrays``, memoized by identity for the solve (``data_as`` costs more
+        than a kernel at K = 1). Each entry keeps its array so a recycled
+        ``id`` cannot hit."""
         cache = self._ptr_cache
+        ptr = self._ptr if ptr is None else ptr
         out = []
         for arr in arrays:
-            entry = cache.get(id(arr))
+            entry = cache.get((id(arr), ptr))
             if entry is None or entry[0] is not arr:
-                entry = (arr, arr.ctypes.data_as(self._ptr))
-                cache[id(arr)] = entry
+                entry = (arr, arr.ctypes.data_as(ptr))
+                cache[(id(arr), ptr)] = entry
             out.append(entry[1])
         return out
 
-    def _bcast(self, factor):
-        """A shared-path factor as a column, broadcast over the lane axis
-        (the numpy lowering only)."""
-        return factor if self._per_lane or factor.ndim == 2 else factor[:, None]
-
     def predictor(self, eD, x, hphi1, F, out):
-        """``a = eD x + hphi1 F``: the C kernel, or the numpy lowering."""
-        if self._predict is None:
-            numerics.predictor(
-                self._bcast(eD), x, self._bcast(hphi1), F, out, self._work
-            )
-            return
+        """``a = eD x + hphi1 F``."""
         self._predict(
             self._dim,
             self._K,
@@ -291,10 +350,7 @@ class HostBackend:
         )
 
     def corrector(self, a, F_a, F, hphi2, out):
-        """``x = a + hphi2 (F_a - F)``: the C kernel, or the numpy lowering."""
-        if self._correct is None:
-            numerics.corrector(a, self._bcast(hphi2), F_a, F, out, self._work)
-            return
+        """``x = a + hphi2 (F_a - F)``."""
         self._correct(
             self._dim,
             self._K,
@@ -315,12 +371,14 @@ class HostBackend:
         """Release the buffers, the coupling and the pointer memo (which pins
         the driver's state planes). Safe before a bind, idempotent after."""
         self._bufs = self._corner = self._factors = None
-        self._work = self._coupling = None
+        self._coupling = None
         self._ptr_cache = {}
         self._apply_off.close()
+        if self._band is not None:
+            self._band.close()
 
 
-def numpy_backend(op, dtype=np.float64):
-    """Host backend on scipy CSR SpMM."""
+def cpu_backend(op, dtype=np.float64):
+    """Host backend on the CSR kernel of :mod:`MCEq.solvers._kernels.etd2`."""
     dtype = state_dtype(dtype)
-    return HostBackend(op, ScipyApplyOff(op.int_off, op.dec_off, dtype), dtype)
+    return HostBackend(op, CsrApplyOff(op.int_off, op.dec_off, dtype), dtype)

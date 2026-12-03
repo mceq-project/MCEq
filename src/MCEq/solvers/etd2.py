@@ -2,7 +2,7 @@
 
 :func:`etd2_driver` is one loop for every route -- paraxial and
 sec(theta)-coupled, single axis, shared-path multi-RHS and the LPT carousel
--- on numpy, MKL, Accelerate and CUDA. :func:`solve_etd2` compiles the
+-- on the CPU kernels, MKL and CUDA. :func:`solve_etd2` compiles the
 operator, binds a backend, runs the loop and releases the handles.
 """
 
@@ -34,12 +34,13 @@ def _fp32_scale(phi, phi0_per_pixel=None):
 
 
 def _serial_dense_blas(be):
-    """Limit OpenBLAS/BLIS to one thread while MKL runs the SpMM.
+    """Limit OpenBLAS/BLIS to one thread on the host backends, whose sparse
+    product and C stages use the thread budget.
 
-    MKL's spinning threads otherwise stall the small dense GEMMs numpy sends
-    to another BLAS on the same cores.
+    Their workers otherwise compete with the BLAS workers for the same cores,
+    and the small dense GEMMs numpy sends to OpenBLAS stall.
     """
-    if be.name != "mkl":
+    if be.xp is not np:
         return nullcontext()
     from threadpoolctl import ThreadpoolController
 
@@ -158,8 +159,8 @@ def etd2_driver(
     paraxial transport; with the sec(theta) transport the coupled corner
     of the state is carried in the eigenbasis of the mode coupling, rotated
     in once before the loop and back once after it. Formulas and stage
-    order: :ref:`solver-math`. On the MKL backend the loop runs the other
-    BLAS pools at one thread (:func:`_serial_dense_blas`).
+    order: :ref:`solver-math`. On the host backends the loop runs OpenBLAS at
+    one thread (:func:`_serial_dense_blas`).
 
     Args:
       nsteps: number of steps.
@@ -449,7 +450,7 @@ def solve_etd2(
     phi,
     grid_idcs=(),
     *,
-    backend="numpy",
+    backend="cpu",
     sec_ops=None,
     schedule=None,
     phi0_per_pixel=None,
@@ -473,7 +474,7 @@ def solve_etd2(
         same rank.
       grid_idcs: step indices to snapshot.
       backend: a kernel name of :func:`MCEq.solvers.backends.make_backend`,
-        e.g. ``"numpy"``, ``"mkl"``, ``"accelerate"`` or ``"cuda"``.
+        ``"cpu"``, ``"mkl"`` or ``"cuda"``.
       sec_ops: sec(theta) operator set of :mod:`MCEq.operators.secant`, or ``None``
         for the paraxial transport.
       schedule, phi0_per_pixel: LPT carousel of

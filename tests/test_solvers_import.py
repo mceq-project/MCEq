@@ -1,9 +1,9 @@
 """`import MCEq.solvers` stays cheap on a machine with no accelerator.
 
-The package pulls in all four backend modules through
+The package pulls in every backend module through
 ``MCEq.solvers.backends.make_backend``, so a dlopen, a cupy import or a hardware probe
 at the top of any one of them would be paid by every user -- including one who
-only ever runs the scipy backend, and one on a machine where the library is not
+only ever runs the CPU kernels, and one on a machine where the library is not
 installed at all. Each backend defers that work into the constructor or the
 function that needs it. This is the gate that keeps it there.
 
@@ -21,7 +21,7 @@ import textwrap
 #: Lazily-resolved ``MCEq.config`` attributes that probe the platform. The
 #: module's ``__getattr__`` caches each answer as a real module attribute, so a
 #: name present in ``config.__dict__`` is one whose probe has run.
-PROBES = ("has_mkl", "has_cuda", "has_accelerate", "mkl_path", "kernel_config")
+PROBES = ("has_mkl", "has_cuda", "has_cpu_kernels", "mkl_path", "kernel_config")
 
 #: Shared objects no backend may pull into the address space at import time.
 ACCELERATOR_LIBS = ("libmkl", "libcudart", "libcublas", "libnvrtc", "libcusparse")
@@ -44,7 +44,7 @@ REPORT = textwrap.dedent(
         repr(
             {{
                 "modules": sorted(
-                    m for m in ("cupy", "MCEq.solvers._kernels.spacc", "MCEq.solvers._kernels.etd2")
+                    m for m in ("cupy", "MCEq.solvers._kernels.etd2")
                     if m in sys.modules
                 ),
                 "mkl_handle": config.mkl is not None,

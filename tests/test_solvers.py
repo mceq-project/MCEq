@@ -5,111 +5,14 @@ import pytest
 
 from MCEq import config
 
-
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-@pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_spacc_matrix_creation(toy_solver_problem, dtype):
-    """SpaccMatrix should be created from a scipy sparse matrix without error.
-
-    Both entry-point families of ``MCEq.solvers._kernels.spacc._SPACC_TYPES``: the mstore slot
-    is typed at creation, so fp32 goes through ``create_sparse_matrix_f32``.
-    """
-    import MCEq.solvers._kernels.spacc as spacc
-
-    int_m = toy_solver_problem[3]
-    sm = spacc.SpaccMatrix(int_m, dtype=dtype)
-    assert sm.store_id is not None
-    assert sm.store_id >= 0
-    assert sm.dim_rows == int_m.shape[0]
-    assert sm.dim_cols == int_m.shape[1]
-    assert sm.nnz == int_m.nnz
-    assert sm.dtype == np.dtype(dtype)
-    assert sm.dtype == np.dtype(dtype)
-    sm.close()
-
-
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-@pytest.mark.parametrize(("dtype", "rtol"), [(np.float64, 1e-12), (np.float32, 1e-5)])
-def test_spacc_gemv_matches_scipy(toy_solver_problem, dtype, rtol):
-    """gemv_npargs should produce the same result as scipy sparse dot."""
-    import MCEq.solvers._kernels.spacc as spacc
-
-    int_m = toy_solver_problem[3]
-    sm = spacc.SpaccMatrix(int_m, dtype=dtype)
-
-    size = int_m.shape[0]
-    x = np.ones(size, dtype=dtype)
-    y = np.zeros(size, dtype=dtype)
-    alpha = 2.0
-
-    sm.gemv_npargs(alpha, x, y)
-
-    expected = alpha * int_m.dot(np.ones(size))
-    assert np.allclose(y, expected, rtol=rtol), (
-        f"gemv result {y} does not match scipy result {expected}"
-    )
-    sm.close()
-
-
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-def test_spacc_double_del_is_safe(toy_solver_problem):
-    """Calling __del__ twice on a SpaccMatrix must not crash (double-free guard)."""
-    import MCEq.solvers._kernels.spacc as spacc
-
-    int_m = toy_solver_problem[3]
-    sm = spacc.SpaccMatrix(int_m)
-    sm.__del__()
-    # After __del__, store_id should be set to None to prevent double-free
-    assert sm.store_id is None, "store_id should be None after __del__"
-    # Second call must not crash
-    sm.__del__()
-
-
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-def test_spacc_del_with_none_store_id():
-    """SpaccMatrix.__del__ with store_id=None must not crash (failed-init guard)."""
-    from scipy.sparse import eye
-
-    import MCEq.solvers._kernels.spacc as spacc
-
-    sm = spacc.SpaccMatrix(eye(3, format="coo"))
-    sm.store_id = None  # Simulate a failed __init__
-    sm.__del__()  # Must not raise or crash
-
-
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-def test_spacc_matrix_store_full():
-    """Filling SIZE_MSTORE (10) slots and then freeing them leaves store clean."""
-    from scipy.sparse import eye
-
-    import MCEq.solvers._kernels.spacc as spacc
-
-    # Fill the free slots only: the store is process-wide, and wiping it
-    # (free_mstore) would free the handles of backends cached on the shared
-    # MCEqRun fixtures, which later tests on this worker reuse.
-    matrices = []
-    with pytest.raises(Exception, match="creation failed"):
-        for _ in range(11):  # SIZE_MSTORE is 10
-            matrices.append(spacc.SpaccMatrix(eye(3, format="coo")))
-    assert matrices, "no free slot: earlier handles leaked"
-
-    # Free explicitly; after this all slots must be available again
-    for m in matrices:
-        m.__del__()
-
-    # A fresh matrix should now succeed (store is not full anymore)
-    extra = spacc.SpaccMatrix(eye(3, format="coo"))
-    assert extra.store_id is not None and extra.store_id >= 0
-    extra.__del__()
+#: The MKL backend as a parameter, skipped without ``libmkl_rt``.
+MKL = pytest.param(
+    "mkl", marks=pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
+)
 
 
 # ---------------------------------------------------------------------------
-# ETD2 (numpy_etd2) tests
+# ETD2 tests
 # ---------------------------------------------------------------------------
 def test_step_formula_has_one_source():
     """The C kernels spell the step out of ``numerics``' table, not their own.
@@ -332,11 +235,11 @@ def test_c_stages_match_numpy_lowering(dim, K, per_lane, dtype):
     exponents, where a contracted multiply-add differs from a rounded one.
     """
     from MCEq.solvers import numerics
-    from MCEq.solvers.backends.host import _C_POINTER, _fused_stages
+    from MCEq.solvers._kernels import etd2 as k
+    from MCEq.solvers.backends.host import _C_POINTER
 
-    stages = _fused_stages(dtype)
-    if stages is None:
-        pytest.skip("MCEq.solvers._kernels.etd2 is not built")
+    sfx = "f64" if dtype is np.float64 else "f32"
+    stages = getattr(k, "etd2_predictor_" + sfx), getattr(k, "etd2_corrector_" + sfx)
     ptr = _C_POINTER[dtype]
     rng = np.random.default_rng(7)
     shape, fshape = (dim, K), ((dim, K) if per_lane else (dim, 1))
@@ -379,76 +282,19 @@ def test_c_stages_match_numpy_lowering(dim, K, per_lane, dtype):
         )
 
 
-@pytest.mark.parametrize("K", [1, 4], ids=["k1", "multirhs"])
-def test_host_solves_without_the_c_extension(toy_solver_problem, K):
-    """An unbuilt source tree falls back to numpy and gets the same answer.
-
-    ``MCEq.solvers._kernels.etd2`` is a compiled extension; before the step stages
-    moved into it the host backend was pure numpy, and a tree that has not
-    been built must not lose the solver entirely. Runs the same solve twice
-    in subprocesses, once with the extension blocked at import, and requires
-    the two to agree to the bit -- the fallback lowers the same expressions
-    from the same table.
-    """
-    import subprocess
-    import sys
-
-    script = """
-import sys, numpy as np, scipy.sparse as sp
-if {block!r}:
-    class Block:
-        def find_spec(self, name, path=None, target=None):
-            if name == "MCEq.solvers._kernels.etd2":
-                raise ImportError("extension not built")
-            return None
-    sys.meta_path.insert(0, Block())
-    from MCEq.solvers.backends.host import _fused_stages
-    assert _fused_stages(np.float64) is None, "the extension was still importable"
-import MCEq.solvers as solvers
-rng = np.random.default_rng(3)
-n = 40
-A = rng.standard_normal((n, n)) * 0.05
-A -= np.diag(np.abs(A).sum(1) + 0.1)
-B = rng.standard_normal((n, n)) * 0.02
-B -= np.diag(np.abs(B).sum(1) + 0.05)
-sol, _ = solvers.solve_etd2(
-    nsteps=25, dX=np.full(25, 0.1), rho_inv=np.linspace(1.3, 2.0, 25),
-    int_m=sp.csr_matrix(A), dec_m=sp.csr_matrix(B),
-    phi=rng.uniform(0.1, 1.0, (n, {K})), grid_idcs=[], backend="numpy",
-)
-sys.stdout.buffer.write(np.ascontiguousarray(sol, dtype=np.float64).tobytes())
-"""
-    out = []
-    for block in (False, True):
-        run = subprocess.run(
-            [sys.executable, "-c", script.format(block=block, K=K)],
-            capture_output=True,
-        )
-        assert run.returncode == 0, run.stderr.decode()[-2000:]
-        out.append(np.frombuffer(run.stdout, dtype=np.float64))
-
-    assert out[0].size == 40 * K
-    assert np.all(np.isfinite(out[1]))
-    assert np.array_equal(out[0], out[1]), (
-        "the numpy fallback does not reproduce the C stages bitwise; max rel "
-        f"{np.max(np.abs(out[1] - out[0]) / np.abs(out[0])):.3e}"
-    )
-
-
 def test_solve_etd2_numpy_runs(toy_solver_problem):
     """ETD2 returns the right shape, no NaN, monotonic decay on the grid.
 
     The toy fixture has only diagonal int_m / dec_m, so ETD2 collapses to
     phi <- exp(h*D) * phi (no off-diagonal stages). We don't compare against
-    a reference here — full-fixture equivalence is covered by the
-    accelerate-vs-numpy tests below.
+    a reference here.
     """
     from MCEq.solvers import solve_etd2
 
     phi0 = toy_solver_problem[-2].copy()
     grid_idcs = toy_solver_problem[-1]
 
-    solution, grid_sol = solve_etd2(*toy_solver_problem, backend="numpy")
+    solution, grid_sol = solve_etd2(*toy_solver_problem, backend="cpu")
     assert solution.shape == phi0.shape
     assert grid_sol.shape == (len(grid_idcs), phi0.shape[0])
     assert not np.isnan(solution).any()
@@ -465,7 +311,7 @@ def test_solve_etd2_numpy_does_not_modify_input_phi(toy_solver_setup):
     phi_original = toy_solver_setup[-2]
     phi_copy = phi_original.copy()
 
-    solution, _ = solve_etd2(*toy_solver_setup, backend="numpy")
+    solution, _ = solve_etd2(*toy_solver_setup, backend="cpu")
 
     assert np.array_equal(phi_original, phi_copy), (
         "solve_etd2 modified the input phi array - this breaks subsequent solver calls"
@@ -476,13 +322,10 @@ def test_solve_etd2_numpy_does_not_modify_input_phi(toy_solver_setup):
 
 
 @pytest.mark.parametrize("K", [1, 4, 16])
-def test_solve_etd2_numpy_multirhs_matches_single_rhs_toy(K):
-    """Multi-RHS ETD2 columns match K independent single-RHS solves bit-exactly.
-
-    scipy's CSR ``@`` against a 2-D (n, K) RHS issues per-column SpMVs with
-    the same arithmetic as the single-RHS path, so the per-column result is
-    arithmetically identical to the single-RHS solve.
-    """
+def test_solve_etd2_multirhs_matches_single_rhs_toy(K):
+    """Multi-RHS ETD2 columns match K independent single-RHS solves to
+    rounding: the CSR kernel splits a row's sum into a different number of
+    partial sums per column-chunk width."""
     import scipy.sparse as sp
 
     from MCEq.solvers import solve_etd2
@@ -507,7 +350,7 @@ def test_solve_etd2_numpy_multirhs_matches_single_rhs_toy(K):
     phi0_multi = rng.uniform(0.1, 1.0, size=(size, K))
 
     sol_multi, grid_multi = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, grid_idcs, backend="numpy"
+        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, grid_idcs, backend="cpu"
     )
     assert sol_multi.shape == (size, K)
     assert grid_multi.shape == (len(grid_idcs), size, K)
@@ -521,37 +364,20 @@ def test_solve_etd2_numpy_multirhs_matches_single_rhs_toy(K):
             dec_m,
             phi0_multi[:, k].copy(),
             grid_idcs,
-            backend="numpy",
+            backend="cpu",
         )
-        assert np.array_equal(sol_multi[:, k], sol_k), (
-            f"column {k} of multi-RHS solution diverges from single-RHS"
-        )
-        assert np.array_equal(grid_multi[:, :, k], grid_k), (
-            f"column {k} of multi-RHS grid snapshots diverges from single-RHS"
-        )
+        np.testing.assert_allclose(sol_multi[:, k], sol_k, rtol=1e-12)
+        np.testing.assert_allclose(grid_multi[:, :, k], grid_k, rtol=1e-12)
 
 
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.parametrize(
-    "kernel",
-    [
-        "numpy_etd2",
-        pytest.param(
-            "accelerate_etd2",
-            marks=pytest.mark.skipif(
-                not config.has_accelerate, reason="Accelerate only on macOS"
-            ),
-        ),
-    ],
-)
-def test_solve_batch_dtype_float32(kernel):
+def test_solve_batch_dtype_float32():
     """FP32 production fluxes retain the 1e-4 budget with guarded steps.
 
     Use the established per-species metric: 1e-12 times each species peak,
     sign-definite rows and three upper-boundary bins trimmed. The old raw
     per-cell maximum selected a negative K0_mu+ boundary residual (~2e-29):
     with 1144 guarded steps its FP32 relative difference grows to 2e-4,
-    while the scored flux maximum is 1.6e-5 on both NumPy and MKL. All
+    while the scored flux maximum is 1.6e-5. All
     values must remain finite; unscored species retain the metric's
     containment check. The numerical budget itself is unchanged.
     """
@@ -563,7 +389,7 @@ def test_solve_batch_dtype_float32(kernel):
     saved_kernel = config.kernel_config
     saved_disabled = list(config.adv_set.get("disabled_particles", []))
     saved_db = config.mceq_db_fname
-    config.kernel_config = kernel
+    config.kernel_config = "cpu_etd2"
     config.adv_set["disabled_particles"] = [11, -11]
     config.mceq_db_fname = "mceq_ci_base_air_1d_v2.h5"
     try:
@@ -638,7 +464,7 @@ def test_solve_etd2_rank_follows_phi():
     phi0_1d = np.linspace(0.2, 1.0, size)
 
     sol_1d, grid_1d = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0_1d, grid_idcs, backend="numpy"
+        nsteps, dX, rho_inv, int_m, dec_m, phi0_1d, grid_idcs, backend="cpu"
     )
     assert sol_1d.shape == (size,)
     assert grid_1d.shape == (len(grid_idcs), size)
@@ -651,7 +477,7 @@ def test_solve_etd2_rank_follows_phi():
         dec_m,
         phi0_1d[:, None].copy(),
         grid_idcs,
-        backend="numpy",
+        backend="cpu",
     )
     assert sol_2d.shape == (size, 1)
     assert np.array_equal(sol_2d[:, 0], sol_1d)
@@ -665,7 +491,7 @@ def test_solve_etd2_rejects_unknown_backend():
     from MCEq.solvers import solve_etd2
 
     int_m = sp.csr_matrix(-0.1 * np.eye(3))
-    with pytest.raises(ValueError, match="numpy_etd2"):
+    with pytest.raises(ValueError, match="cpu_etd2"):
         solve_etd2(
             1, np.ones(1), np.ones(1), int_m, int_m, np.ones(3), [], backend="opencl"
         )
@@ -673,8 +499,8 @@ def test_solve_etd2_rejects_unknown_backend():
 
 @pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
 @pytest.mark.parametrize("K", [1, 4, 16])
-def test_solve_etd2_mkl_multirhs_matches_numpy_multirhs_toy(K):
-    """MKL multi-RHS columns match numpy multi-RHS columns within fp64 ε."""
+def test_solve_etd2_mkl_multirhs_matches_cpu_multirhs_toy(K):
+    """MKL multi-RHS columns match the CPU kernels to rounding."""
     import scipy.sparse as sp
 
     from MCEq.solvers import solve_etd2
@@ -696,19 +522,18 @@ def test_solve_etd2_mkl_multirhs_matches_numpy_multirhs_toy(K):
 
     phi0_multi = rng.uniform(0.1, 1.0, size=(size, K))
 
-    sol_numpy, _ = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="numpy"
+    sol_cpu, _ = solve_etd2(
+        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="cpu"
     )
     sol_mkl, _ = solve_etd2(
         nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="mkl"
     )
-    np.testing.assert_allclose(sol_mkl, sol_numpy, rtol=5e-13, atol=0)
+    np.testing.assert_allclose(sol_mkl, sol_cpu, rtol=1e-12, atol=0)
 
 
-@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
 @pytest.mark.parametrize("K", [1, 4])
-@pytest.mark.parametrize("backend", ["numpy", "mkl"])
-def test_solve_etd2_fp32_matches_numpy_multirhs_toy(backend, K):
+@pytest.mark.parametrize("backend", ["cpu", MKL])
+def test_solve_etd2_fp32_matches_fp64_multirhs_toy(backend, K):
     """The host backends at fp32 hold 1e-4 rel-L2 vs the fp64 reference."""
     import scipy.sparse as sp
 
@@ -732,7 +557,7 @@ def test_solve_etd2_fp32_matches_numpy_multirhs_toy(backend, K):
     phi0_multi = rng.uniform(0.1, 1.0, size=(size, K))
 
     sol_numpy, _ = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="numpy"
+        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="cpu"
     )
     sol_f32, _ = solve_etd2(
         nsteps,
@@ -747,7 +572,7 @@ def test_solve_etd2_fp32_matches_numpy_multirhs_toy(backend, K):
     )
     assert sol_f32.dtype == np.float64  # the driver hands back fp64
     rel_l2 = np.linalg.norm(sol_f32 - sol_numpy) / max(np.linalg.norm(sol_numpy), 1e-30)
-    assert rel_l2 < 1e-4, f"{backend} fp32 (K={K}) vs numpy fp64 rel-L2 = {rel_l2:.3e}"
+    assert rel_l2 < 1e-4, f"{backend} fp32 (K={K}) vs fp64 rel-L2 = {rel_l2:.3e}"
 
 
 def test_solve_etd2_fp32_below_normal_range():
@@ -768,55 +593,11 @@ def test_solve_etd2_fp32_below_normal_range():
     int_m, dec_m = sp.csr_matrix(A), sp.csr_matrix(B)
     phi0 = rng.uniform(0.1, 1.0, size=(size, 2)) * 1e-40
 
-    sol64, _ = solve_etd2(nsteps, dX, rho_inv, int_m, dec_m, phi0, [], backend="numpy")
+    sol64, _ = solve_etd2(nsteps, dX, rho_inv, int_m, dec_m, phi0, [], backend="cpu")
     sol32, _ = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0, [], backend="numpy", dtype=np.float32
+        nsteps, dX, rho_inv, int_m, dec_m, phi0, [], backend="cpu", dtype=np.float32
     )
     np.testing.assert_allclose(sol32, sol64, rtol=1e-4, atol=0)
-
-
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-@pytest.mark.parametrize("K", [1, 4, 16, 70])
-def test_solve_etd2_accelerate_multirhs_matches_numpy_multirhs_toy(K):
-    """Accelerate multi-RHS columns match numpy multi-RHS columns within fp64 eps.
-
-    Both runs are the same driver over the same operator; the only
-    difference is the ``apply_off`` binding (scipy CSR vs Apple Accelerate
-    ``sparse_matrix_product_dense_double`` on column-major staging).
-    Differences are at the few ULP level and the test uses np.allclose with
-    a tight tolerance. K = 70 crosses the 64-column SpMM tile boundary.
-    """
-    import scipy.sparse as sp
-
-    from MCEq.solvers import solve_etd2
-
-    rng = np.random.default_rng(7)
-    nsteps = 30
-    size = 24
-    dX = np.full(nsteps, 0.1)
-    rho_inv = np.linspace(1.0, 2.0, nsteps)
-    grid_idcs = [5, 15, 25]
-
-    A = rng.standard_normal((size, size)) * 0.05
-    A[np.abs(A) < 0.02] = 0.0
-    A -= np.diag(np.abs(A).sum(axis=1) + 0.1)
-    B = rng.standard_normal((size, size)) * 0.02
-    B[np.abs(B) < 0.01] = 0.0
-    B -= np.diag(np.abs(B).sum(axis=1) + 0.05)
-    int_m = sp.csr_matrix(A)
-    dec_m = sp.csr_matrix(B)
-
-    phi0_multi = rng.uniform(0.1, 1.0, size=(size, K))
-
-    sol_numpy, _ = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, grid_idcs, backend="numpy"
-    )
-    sol_spacc, _ = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, grid_idcs, backend="accelerate"
-    )
-
-    np.testing.assert_allclose(sol_spacc, sol_numpy, rtol=5e-13, atol=0)
 
 
 @pytest.mark.skipif(not config.has_cuda, reason="CuPy not available")
@@ -852,7 +633,7 @@ def test_solve_etd2_cuda_multirhs_matches_numpy_multirhs_toy(K):
     phi0_multi = rng.uniform(0.1, 1.0, size=(size, K))
 
     sol_numpy, grid_numpy = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, grid_idcs, backend="numpy"
+        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, grid_idcs, backend="cpu"
     )
     sol_cuda, grid_cuda = solve_etd2(
         nsteps,
@@ -885,8 +666,8 @@ def test_solve_etd2_cuda_multirhs_f32_matches_numpy_multirhs_toy(K):
     """fp32 cupy multi-RHS holds 1e-4 rel-L2 vs the fp64 numpy reference.
 
     Per the multi-RHS handover plan: fp32 stability budget is 1e-4 relative
-    error (verified against per-particle MCEq SIBYLL21 fluxes on Mac
-    Accelerate; same arithmetic carries to cupy by construction).
+    error (verified against per-particle MCEq SIBYLL21 fluxes on the host
+    backend; same arithmetic carries to cupy by construction).
     """
     import scipy.sparse as sp
 
@@ -910,7 +691,7 @@ def test_solve_etd2_cuda_multirhs_f32_matches_numpy_multirhs_toy(K):
     phi0_multi = rng.uniform(0.1, 1.0, size=(size, K))
 
     sol_numpy, _ = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="numpy"
+        nsteps, dX, rho_inv, int_m, dec_m, phi0_multi, [], backend="cpu"
     )
     sol_cuda32, _ = solve_etd2(
         nsteps,
@@ -983,7 +764,7 @@ def test_etd2_numpy_stable_at_high_zenith():
             theta_deg=89.0,
             primary_model=(pm.HillasGaisser2012, "H3a"),
         )
-        phi_etd = _solve_with_kernel(mceq, "numpy_etd2")
+        phi_etd = _solve_with_kernel(mceq, "cpu_etd2")
 
         assert np.all(np.isfinite(phi_etd)), "ETD2 blew up at theta=89 deg"
 
@@ -1059,7 +840,7 @@ def test_solve_etd2_numpy_second_order_convergence():
         from MCEq.core import MCEqRun
         from MCEq.solvers import solve_etd2
 
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         mceq = MCEqRun(
             interaction_model="SIBYLL21",
             theta_deg=0.0,
@@ -1090,7 +871,7 @@ def test_solve_etd2_numpy_second_order_convergence():
                 dec_m,
                 mceq._phi0.copy(),
                 [],
-                backend="numpy",
+                backend="cpu",
             )
             return phi
 
@@ -1142,103 +923,7 @@ def test_solve_etd2_numpy_second_order_convergence():
 
 
 # ---------------------------------------------------------------------------
-# ETD2 (Apple Accelerate) tests
-# ---------------------------------------------------------------------------
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-def test_solve_etd2_accelerate_matches_numpy_etd2_toy(toy_solver_problem):
-    """Trivial-matrix smoke test.
-
-    The toy fixture has purely diagonal int_m/dec_m, so both off-diagonals
-    are empty (nnz=0). The binding should detect that and skip the SpMV
-    calls; the result is just the integrating-factor `exp(h*D) * phi` per
-    step. This catches the empty-matrix code path without requiring a
-    full MCEqRun.
-    """
-    from MCEq.solvers import solve_etd2
-
-    nsteps, dX, rho_inv, int_m, dec_m, phi, grid_idcs = toy_solver_problem
-
-    sol_numpy, _ = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi.copy(), grid_idcs, backend="numpy"
-    )
-    sol_spacc, _ = solve_etd2(
-        nsteps, dX, rho_inv, int_m, dec_m, phi.copy(), grid_idcs, backend="accelerate"
-    )
-    assert sol_spacc == pytest.approx(sol_numpy, rel=1e-12, abs=1e-15), (
-        "accelerate differs from numpy on toy diagonal-only problem"
-    )
-
-
-@pytest.mark.xdist_group("spacc")
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-def test_solve_etd2_accelerate_matches_numpy_etd2_real(mceq_sib21):
-    """Equivalence test on real MCEq matrices with non-trivial off-diagonals.
-
-    Builds a uniform mid-point sampled path at theta=60 with the default
-    (no-mixing) particle treatment, runs both backends on that fixed path,
-    asserts agreement to ~1e-12 — the 4 SpMVs/step are the same operation
-    in both backends, so equality is essentially arithmetic round-off.
-    """
-    from MCEq.solvers import solve_etd2
-
-    mceq_sib21.set_theta_deg(60.0)
-
-    h = 5.0
-    max_X = mceq_sib21.density_model.max_X
-    n_full = int((max_X - config.X_start) // h)
-    tail = (max_X - config.X_start) - n_full * h
-    if tail > 1e-9:
-        dX = np.full(n_full + 1, h, dtype=np.float64)
-        dX[-1] = tail
-    else:
-        dX = np.full(n_full, h, dtype=np.float64)
-    Xs = config.X_start + np.concatenate([[0.0], np.cumsum(dX)[:-1]])
-    ri = mceq_sib21.density_model.r_X2rho
-    rho_inv = np.array([ri(Xs[i] + 0.5 * dX[i]) for i in range(len(dX))])
-    grid_idcs = []
-    nsteps = len(dX)
-    phi0 = mceq_sib21._phi0.copy()
-
-    sol_numpy, _ = solve_etd2(
-        nsteps,
-        dX,
-        rho_inv,
-        mceq_sib21.int_m,
-        mceq_sib21.dec_m,
-        phi0.copy(),
-        grid_idcs,
-        backend="numpy",
-    )
-
-    from MCEq.operators.compiled import split_diagonal
-
-    _, _, int_off, dec_off = split_diagonal(mceq_sib21.int_m, mceq_sib21.dec_m)
-    assert int_off.nnz > 0 and dec_off.nnz > 0, (
-        "real matrices should have non-empty off-diagonals"
-    )
-    sol_spacc, _ = solve_etd2(
-        nsteps,
-        dX,
-        rho_inv,
-        mceq_sib21.int_m,
-        mceq_sib21.dec_m,
-        phi0.copy(),
-        grid_idcs,
-        backend="accelerate",
-    )
-
-    assert np.all(np.isfinite(sol_spacc)), "accelerate produced non-finite values"
-    rel_l2 = np.linalg.norm(sol_spacc - sol_numpy) / max(
-        np.linalg.norm(sol_numpy), 1e-30
-    )
-    assert rel_l2 < 1e-12, (
-        f"accelerate vs numpy rel-L2 = {rel_l2:.3e} (expected < 1e-12)"
-    )
-
-
-# ---------------------------------------------------------------------------
-# ETD2 (Intel MKL / NVIDIA CUDA) tests
+# ETD2 backend equivalence on the full database
 # ---------------------------------------------------------------------------
 # These backend tests build their own MCEqRun rather than reusing the shared
 # ``mceq_sib21`` fixture (which is calibrated against the reduced compact DB
@@ -1254,12 +939,9 @@ def mceq_sib21_full_db():
 
     saved_db = config.mceq_db_fname
     saved_disabled = list(config.adv_set.get("disabled_particles", []))
-    saved_mkl_threads = config.mkl_threads
     config.mceq_db_fname = "mceq_db_lext_dpm193_v143.h5"
     config.adv_set["disabled_particles"] = []
     try:
-        if config.has_mkl:
-            config.set_mkl_threads(2)
         mceq = MCEqRun(
             interaction_model="SIBYLL21",
             theta_deg=0.0,
@@ -1269,14 +951,12 @@ def mceq_sib21_full_db():
     finally:
         config.mceq_db_fname = saved_db
         config.adv_set["disabled_particles"] = saved_disabled
-        if config.mkl_threads != saved_mkl_threads:
-            config.set_mkl_threads(saved_mkl_threads)
 
 
 def _uniform_path_theta60(mceq, h=5.0):
     """Build a uniform mid-point-sampled path at theta=60 deg.
 
-    Used by the MKL and CUDA equivalence tests so both run on identical
+    Used by the CUDA equivalence tests so both run on identical
     inputs and produce comparable rel-L2 numbers.
     """
     mceq.set_theta_deg(60.0)
@@ -1296,13 +976,10 @@ def _uniform_path_theta60(mceq, h=5.0):
 
 @pytest.mark.xdist_group("full_db")
 @pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
-def test_etd2_mkl_matches_numpy_real(mceq_sib21_full_db):
-    """Equivalence test on real MCEq matrices: the MKL backend vs numpy.
-
-    The MKL handles are CSR, the same arithmetic and the same summation
-    order as the scipy SpMV, so the two backends agree to round-off
-    (~1e-12) rather than to a looser storage-dependent bound.
-    """
+def test_etd2_mkl_matches_cpu_real(mceq_sib21_full_db):
+    """Equivalence test on real MCEq matrices: the MKL backend vs the CPU
+    kernels. Both are CSR products that differ only in the order of the
+    partial sums, so they agree to round-off."""
     from MCEq.operators.compiled import compile_operator, split_diagonal
     from MCEq.solvers import etd2_driver, mkl_backend, solve_etd2
 
@@ -1311,7 +988,7 @@ def test_etd2_mkl_matches_numpy_real(mceq_sib21_full_db):
     grid_idcs = []
     phi0 = mceq._phi0.copy()
 
-    sol_numpy, _ = solve_etd2(
+    sol_cpu, _ = solve_etd2(
         nsteps,
         dX,
         rho_inv,
@@ -1319,7 +996,7 @@ def test_etd2_mkl_matches_numpy_real(mceq_sib21_full_db):
         mceq.dec_m,
         phi0.copy(),
         grid_idcs,
-        backend="numpy",
+        backend="cpu",
     )
 
     _, _, int_off, dec_off = split_diagonal(mceq.int_m, mceq.dec_m)
@@ -1335,12 +1012,46 @@ def test_etd2_mkl_matches_numpy_real(mceq_sib21_full_db):
         be.close()
 
     assert np.all(np.isfinite(sol_mkl)), "mkl_etd2 produced non-finite values"
-    rel_l2 = np.linalg.norm(sol_mkl - sol_numpy) / max(np.linalg.norm(sol_numpy), 1e-30)
-    # CSR is the same arithmetic as numpy → bit-exact bound.
+    rel_l2 = np.linalg.norm(sol_mkl - sol_cpu) / max(np.linalg.norm(sol_cpu), 1e-30)
     tol = 1e-12
     assert rel_l2 < tol, (
-        f"mkl_etd2 vs numpy_etd2 rel-L2 = {rel_l2:.3e} (expected < {tol})"
+        f"mkl_etd2 vs cpu_etd2 rel-L2 = {rel_l2:.3e} (expected < {tol})"
     )
+
+
+@pytest.mark.xdist_group("full_db")
+@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
+def test_etd2_mkl_stable_at_high_zenith():
+    """Regression: MKL ETD2 must stay finite at theta=89 deg.
+
+    Mirrors the cpu_etd2 stability test — at extreme zenith the
+    diagonal-exact treatment is the only thing keeping the integrator
+    stable. e±/γ disabled per the EM-cascade caveat.
+    """
+    import crflux.models as pm
+
+    from MCEq.core import MCEqRun
+
+    saved = list(config.adv_set.get("disabled_particles", []))
+    saved_kernel = config.kernel_config
+    saved_db = config.mceq_db_fname
+    config.adv_set["disabled_particles"] = [11, -11]
+    config.mceq_db_fname = "mceq_db_lext_dpm193_v143.h5"
+    try:
+        mceq = MCEqRun(
+            interaction_model="SIBYLL21",
+            theta_deg=89.0,
+            primary_model=(pm.HillasGaisser2012, "H3a"),
+        )
+        config.kernel_config = "mkl_etd2"
+        mceq.integration_path = None
+        mceq.solve()
+        phi = mceq._solution
+        assert np.all(np.isfinite(phi)), "MKL ETD2 blew up at theta=89 deg"
+    finally:
+        config.adv_set["disabled_particles"] = saved
+        config.kernel_config = saved_kernel
+        config.mceq_db_fname = saved_db
 
 
 def _per_species_max_rel(mceq, ref, new, floor=1e-12):
@@ -1371,10 +1082,9 @@ def _per_species_max_rel(mceq, ref, new, floor=1e-12):
 
 
 @pytest.mark.xdist_group("full_db")
-@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
 @pytest.mark.skipif(not config.has_cuda, reason="CuPy not available")
-def test_etd2_fp32_mkl_vs_cuda_per_species_real(mceq_sib21_full_db):
-    """fp32 MKL vs fp32 CUDA on the real operator, per species (D18, D22).
+def test_etd2_fp32_cpu_vs_cuda_per_species_real(mceq_sib21_full_db):
+    """fp32 CPU vs fp32 CUDA on the real operator, per species (D18, D22).
 
     Two uniform theta=60 paths over one operator and initial state: ``h = 5``
     is inside the explicit-stepping stiffness limit of the EM block, ``h = 20``
@@ -1415,7 +1125,7 @@ def test_etd2_fp32_mkl_vs_cuda_per_species_real(mceq_sib21_full_db):
 
     for h in (5.0, 20.0):
         path = _uniform_path_theta60(mceq, h=h)
-        per_species = _per_species_max_rel(mceq, run(path, "mkl"), run(path, "cuda"))
+        per_species = _per_species_max_rel(mceq, run(path, "cpu"), run(path, "cuda"))
         # nan (nothing above the floor) is unmeasurable, not inside the budget.
         # Hadronic-only database bundles may contain no electron channels.
         # Keep the non-EM parity check active for those bundles.
@@ -1424,7 +1134,7 @@ def test_etd2_fp32_mkl_vs_cuda_per_species_real(mceq_sib21_full_db):
             v for name, v in per_species.items() if name not in em and np.isfinite(v)
         )
         print(
-            f"h={h:g} ({path[0]} steps) mkl32 vs cuda32 per-species max-rel: "
+            f"h={h:g} ({path[0]} steps) cpu32 vs cuda32 per-species max-rel: "
             f"e+- {worst_em:.3e}, other {worst_other:.3e}"
         )
         assert worst_other <= 1e-4, (
@@ -1440,7 +1150,7 @@ def test_etd2_fp32_mkl_vs_cuda_per_species_real(mceq_sib21_full_db):
             )
 
 
-def test_numpy_etd2_empty_dec_off():
+def test_etd2_empty_dec_off():
     """A pure e±/γ EM-cascade solve disables all decays, so dec_m has no
     off-diagonal. The kernel must carry an all-zero ``dec_off`` through the
     per-step SpMV at the same dimension as the non-empty ``int_off``.
@@ -1460,44 +1170,9 @@ def test_numpy_etd2_empty_dec_off():
     dX = np.full(nsteps, 0.1)
     rho_inv = np.ones(nsteps)
     phi = np.ones(dim)
-    sol, _ = solve_etd2(nsteps, dX, rho_inv, int_m, dec_m, phi, [], backend="numpy")
+    sol, _ = solve_etd2(nsteps, dX, rho_inv, int_m, dec_m, phi, [], backend="cpu")
     assert sol.shape == (dim,)
     assert np.isfinite(sol).all()
-
-
-@pytest.mark.xdist_group("full_db")
-@pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
-def test_etd2_mkl_stable_at_high_zenith():
-    """Regression: MKL ETD2 must stay finite at theta=89 deg.
-
-    Mirrors the numpy_etd2 stability test — at extreme zenith the
-    diagonal-exact treatment is the only thing keeping the integrator
-    stable. e±/γ disabled per the EM-cascade caveat.
-    """
-    import crflux.models as pm
-
-    from MCEq.core import MCEqRun
-
-    saved = list(config.adv_set.get("disabled_particles", []))
-    saved_kernel = config.kernel_config
-    saved_db = config.mceq_db_fname
-    config.adv_set["disabled_particles"] = [11, -11]
-    config.mceq_db_fname = "mceq_db_lext_dpm193_v143.h5"
-    try:
-        mceq = MCEqRun(
-            interaction_model="SIBYLL21",
-            theta_deg=89.0,
-            primary_model=(pm.HillasGaisser2012, "H3a"),
-        )
-        config.kernel_config = "mkl_etd2"
-        mceq.integration_path = None
-        mceq.solve()
-        phi = mceq._solution
-        assert np.all(np.isfinite(phi)), "MKL ETD2 blew up at theta=89 deg"
-    finally:
-        config.adv_set["disabled_particles"] = saved
-        config.kernel_config = saved_kernel
-        config.mceq_db_fname = saved_db
 
 
 # ---------------------------------------------------------------------------
@@ -1510,7 +1185,7 @@ def test_solve_etd2_cuda_matches_numpy_real(mceq_sib21_full_db):
 
     cuSPARSE may reorder partial sums vs scipy CSR, so we tolerate a
     rel-L2 of 1e-9 instead of round-off — but anything looser would mask
-    a real bug. Path matches the MKL test for parity.
+    a real bug.
     """
     from MCEq.solvers import solve_etd2
 
@@ -1527,7 +1202,7 @@ def test_solve_etd2_cuda_matches_numpy_real(mceq_sib21_full_db):
         mceq.dec_m,
         phi0.copy(),
         grid_idcs,
-        backend="numpy",
+        backend="cpu",
     )
     sol_cuda, _ = solve_etd2(
         nsteps,
@@ -1548,7 +1223,7 @@ def test_solve_etd2_cuda_matches_numpy_real(mceq_sib21_full_db):
     # cuSPARSE reorders partial sums vs scipy — round-off-bounded but not
     # bit-exact. 1e-9 catches systematic bugs while tolerating reorder.
     assert rel_l2 < 1e-9, (
-        f"cuda_etd2 vs numpy_etd2 rel-L2 = {rel_l2:.3e} (expected < 1e-9)"
+        f"cuda_etd2 vs cpu_etd2 rel-L2 = {rel_l2:.3e} (expected < 1e-9)"
     )
 
 
@@ -1670,7 +1345,7 @@ def test_solve_etd2_numpy_generalized_target_convergence():
                 mceq.dec_m,
                 mceq._phi0.copy(),
                 [],
-                backend="numpy",
+                backend="cpu",
             )
             assert np.all(np.isfinite(sol)), (
                 f"ETD2 on water at h={h} produced non-finite values"
@@ -1708,7 +1383,7 @@ def test_solve_etd2_numpy_generalized_target_convergence():
 # ETD2 path-parameter wiring through MCEqRun.solve()
 # ---------------------------------------------------------------------------
 def test_etd2_solve_default_path(mceq_sib21):
-    """``mceq.solve()`` with ``kernel_config="numpy_etd2"`` must build a
+    """``mceq.solve()`` with ``kernel_config="cpu_etd2"`` must build a
     non-uniform path automatically (no ``solve_from_integration_path``
     needed) and produce a finite muon spectrum.
 
@@ -1720,7 +1395,7 @@ def test_etd2_solve_default_path(mceq_sib21):
     mceq_sib21.set_theta_deg(60.0)
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         mceq_sib21.integration_path = None
         mceq_sib21.solve()  # no explicit path injection — should auto-build
         n_etd = mceq_sib21.integration_path[0]
@@ -1748,7 +1423,7 @@ def test_etd2_solve_eps_override_shifts_step_count(mceq_sib21):
     mceq_sib21.set_theta_deg(60.0)
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         mceq_sib21.integration_path = None
         mceq_sib21.solve(eps=0.3)
         n_default = mceq_sib21.integration_path[0]
@@ -1771,7 +1446,7 @@ def test_etd2_solve_path_cache_invalidates_on_param_change(mceq_sib21):
     mceq_sib21.set_theta_deg(60.0)
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         mceq_sib21.integration_path = None
         mceq_sib21.solve()
         path_a = mceq_sib21.integration_path
@@ -1803,7 +1478,7 @@ def test_etd2_solve_int_grid_dense(mceq_sib21):
     saved_kernel = config.kernel_config
     max_X = mceq_sib21.density_model.max_X
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
 
         for n_grid in (50, 5000):
             int_grid = np.linspace(max_X / n_grid, max_X, n_grid, dtype=np.float64)
@@ -1844,7 +1519,7 @@ def test_etd2_solve_int_grid_below_X_start_raises(mceq_sib21):
     saved_kernel = config.kernel_config
     saved_X_start = config.X_start
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         config.X_start = 50.0
         mceq_sib21.integration_path = None
         with pytest.raises(ValueError, match="larger than or equal to X_start"):
@@ -1864,7 +1539,7 @@ def test_solve_fullsky_2d_phi0_tiled_matches_1d(mceq_sib21):
     """
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         zenith_grid = np.array([0.0, 30.0, 60.0])
         K = zenith_grid.size
         phi0_1d = mceq_sib21._phi0.copy()
@@ -1886,7 +1561,7 @@ def test_solve_fullsky_2d_phi0_per_pixel_matches_serial(mceq_sib21):
     """
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         zenith_grid = np.array([10.0, 45.0, 70.0])
         K = zenith_grid.size
         rng = np.random.default_rng(20260523)
@@ -1920,7 +1595,7 @@ def test_solve_fullsky_2d_phi0_carousel_K_invariant(mceq_sib21):
     """
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         zenith_grid = np.array([0.0, 20.0, 40.0, 60.0, 80.0])
         K = zenith_grid.size
         rng = np.random.default_rng(20260524)
@@ -2153,14 +1828,14 @@ def test_em_adaptive_step_off_matches_legacy():
 # ---------------------------------------------------------------------------
 def test_solve_batch_shared_matches_solve(mceq_sib21):
     """solve_batch(conditions=None) must reproduce K back-to-back solve()
-    calls bit-for-bit (the shared-path multi-RHS kernel is bit-exact vs
-    the single-RHS kernel), including int_grid snapshots, and must not
-    mutate the instance solution state.
+    calls to rounding (the CSR kernel's partial sums depend on the column
+    count), including int_grid snapshots, and must not mutate the instance
+    solution state.
     """
     saved_kernel = config.kernel_config
 
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         mceq_sib21.set_zenith_azimuth(30.0)
         int_grid = [100.0, 400.0, 900.0]
         phi0_base = mceq_sib21.get_initial_state()
@@ -2180,11 +1855,11 @@ def test_solve_batch_shared_matches_solve(mceq_sib21):
         for k, s in enumerate(scales):
             mceq_sib21._phi0[:] = s * phi0_base
             mceq_sib21.solve(int_grid=int_grid)
-            assert np.array_equal(res.sol[:, k], mceq_sib21._solution), (
-                f"column {k} of solve_batch diverges from solve()"
+            np.testing.assert_allclose(
+                res.sol[:, k], mceq_sib21._solution, rtol=1e-12, atol=0
             )
-            assert np.array_equal(res.grid_sol[:, :, k], mceq_sib21.grid_sol), (
-                f"column {k} snapshots diverge from solve()"
+            np.testing.assert_allclose(
+                res.grid_sol[:, :, k], mceq_sib21.grid_sol, rtol=1e-12, atol=0
             )
         mceq_sib21._phi0[:] = saved_phi0
     finally:
@@ -2199,7 +1874,7 @@ def test_solve_batch_conditions_matches_fullsky(mceq_sib21):
     """
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         zenith_grid = np.array([0.0, 30.0, 60.0])
         conditions = [{"zenith_deg": float(z)} for z in zenith_grid]
 
@@ -2222,7 +1897,7 @@ def test_solve_batch_duplicate_conditions_use_shared_route(mceq_sib21):
     """
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         phi0_base = mceq_sib21.get_initial_state()
         phi0_multi = np.stack([phi0_base, 2.0 * phi0_base], axis=1)
 
@@ -2250,7 +1925,7 @@ def test_solve_batch_density_model_override_matches_serial(mceq_sib21):
     saved_kernel = config.kernel_config
     dm_before = mceq_sib21.density_model
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         mceq_sib21.set_zenith_azimuth(20.0)
         theta_before = mceq_sib21.density_model.theta_deg
 
@@ -2317,7 +1992,7 @@ def test_batch_result_get_solution_matches_serial(mceq_sib21):
     """
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         zenith_grid = np.array([15.0, 55.0])
         res = mceq_sib21.solve_fullsky(zenith_grid)
 
@@ -2366,7 +2041,7 @@ def test_batch_result_skymap(mceq_sib21):
     """
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         zenith_grid = np.array([0.0, 45.0])
         azimuth_grid = np.array([0.0, 180.0])
         res = mceq_sib21.solve_fullsky(zenith_grid, azimuth_grid)
@@ -2415,7 +2090,7 @@ def test_solve_fullsky_2d_phi0_explicit_cutoff_warns(mceq_sib21):
     phi0 must emit a warning (the cutoff is not applied on top)."""
     saved_kernel = config.kernel_config
     try:
-        config.kernel_config = "numpy_etd2"
+        config.kernel_config = "cpu_etd2"
         zenith_grid = np.array([0.0, 30.0])
         phi0_2d = np.broadcast_to(
             mceq_sib21.get_initial_state()[:, None],
@@ -2618,6 +2293,75 @@ def test_solve_fullsky_returns_the_pixel_index_on_request(mceq_sib21):
     assert index.tolist() == [[i, j] for i in range(2) for j in range(3)]
     assert index is res.pixel_index
     assert res.sol.shape[1] == 6
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+@pytest.mark.parametrize("K", [1, 3, 8, 15, 70])
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("per_lane", [False, True])
+def test_csr_apply_off_matches_scipy(monkeypatch, dtype, K, threads, per_lane):
+    """``int_off x + ri dec_off x`` against scipy: column chunks of 8, 4, 2, 1,
+    serial and threaded row blocks, a scalar ``ri`` or one per lane, then
+    accumulated onto the first result."""
+    import scipy.sparse as sp
+
+    from MCEq.solvers.backends.host import CsrApplyOff
+
+    monkeypatch.setattr(config, "threads", threads)
+    rng = np.random.default_rng(7)
+    dim = 300
+    A = sp.random(dim, dim, density=0.05, random_state=1, format="csr")
+    B = sp.random(dim, dim, density=0.02, random_state=2, format="lil")
+    B[5] = 0.0  # an empty row
+    B = B.tocsr()
+    x = rng.uniform(-1, 1, (dim, K)).astype(dtype)
+    ri = rng.uniform(0.5, 2, K) if per_lane else 0.7
+    out = np.full((dim, K), np.nan, dtype=dtype)
+    f = CsrApplyOff(A, B, dtype=dtype)
+    f.bind(dim, K, 1)
+    f(x, out, np.asarray(ri, dtype=dtype) if per_lane else ri)
+    x64 = x.astype(np.float64)
+    ref = A @ x64 + (B @ x64) * ri
+    f(x, out, np.asarray(ri, dtype=dtype) if per_lane else ri, accumulate=True)
+    ref = 2 * ref
+    rtol = 1e-12 if dtype is np.float64 else 1e-5
+    np.testing.assert_allclose(out, ref, rtol=rtol, atol=rtol * np.abs(ref).max())
+
+
+@pytest.mark.parametrize("shape", ["shared", "lanes", "lane_diagonals"])
+def test_c_diag_factors_match_numpy(monkeypatch, shape):
+    """The C diagonal factors equal :func:`MCEq.solvers.numerics.diagonal_factors`
+    across both Taylor branches, with a lane at ``h == 0``. libm's exp and
+    numpy's SIMD exp may differ in the last bit; ``e^z - 1`` near the Taylor
+    switch amplifies that by about ``1/|z|`` in phi1 and phi2, below the
+    truncation error of the formula table."""
+
+    from MCEq.solvers import numerics
+    from MCEq.solvers.backends.host import HostBackend
+
+    rng = np.random.default_rng(3)
+    dim, K = 5000, 7
+    mag = 10.0 ** rng.uniform(-8, 1, dim)
+    d_int, d_dec = -mag, -rng.uniform(0, 1, dim) * mag
+    if shape == "shared":
+        h, ri, bshape = 0.37, 1.3, (dim,)
+    else:
+        h, ri, bshape = rng.uniform(0, 5, K), rng.uniform(0.1, 3, K), (dim, K)
+        h[2] = 0.0
+        if shape == "lane_diagonals":
+            s = rng.uniform(0.5, 2, (dim, K))
+            d_int, d_dec = d_int[:, None] * s, d_dec[:, None] * s
+    ref = numerics.step_buffers(bshape)
+    numerics.diagonal_factors(h, ri, d_int, d_dec, ref)
+    be = HostBackend.__new__(HostBackend)
+    be.d_int, be.d_dec, be._threads = d_int, d_dec, 4
+    be._lane = np.empty((2, 1 if shape == "shared" else K))
+    be._lane_rows, be._ptr_cache, be._ptr = tuple(be._lane), {}, None
+    got = numerics.step_buffers(bshape)
+    be._diagonal_factors(h, ri, got)
+    for name in ("eD", "phi1", "phi2"):
+        rtol = 5e-16 if name == "eD" else 1e-11
+        np.testing.assert_allclose(got[name], ref[name], rtol=rtol, atol=0)
 
 
 @pytest.mark.parametrize("theta", [0.0, 60.0, 85.0])

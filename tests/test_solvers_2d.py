@@ -1,15 +1,10 @@
-"""Cross-backend equivalence on the 2D stitched matrix.
+"""Solves on the 2D stitched matrix: CPU against MKL and CUDA, and the coupled route.
 
-Asserts that every ETD2RK backend the host provides produces the same
-solution on the stitched (n_k * dim_states) operator built from a 2D
-database. v2's existing ``test_solve_etd2_accelerate_matches_numpy_etd2_real``
-covers the 1D path; the 2D matrix is just a bigger CSR — the driver is
-dimension-agnostic, so equality holds to round-off.
-
-Each backend gates on the capability probe the rest of the suite uses:
-``config.has_accelerate`` (macOS), ``config.has_mkl`` (``libmkl_rt`` under the
-prefix) and ``config.has_cuda`` (an importable cupy *and* a visible device).
-Every test needs the 2D CI database (Legendre, 25 MB) and skips without it.
+The stitched (n_k * dim_states) operator is just a bigger CSR -- the driver
+is dimension-agnostic, so the backends agree to round-off. MKL gates on
+``config.has_mkl`` (``libmkl_rt`` under the prefix), CUDA on
+``config.has_cuda`` (an importable cupy *and* a visible device). Every test
+needs the 2D CI database (Legendre, 25 MB) and skips without it.
 """
 
 import os
@@ -97,43 +92,24 @@ def _solve(kernel, base, secant=False, cap=75.0):
     return mceq._solution
 
 
-@pytest.mark.skipif(not config.has_accelerate, reason="Accelerate only on macOS")
-@pytest.mark.parametrize("secant", [False, "require"], ids=["paraxial", "coupled"])
-def test_2d_accelerate_matches_numpy(base_config, secant):
-    """Accelerate ETD2 on the 2D stitched matrix matches numpy ETD2 to round-off."""
-    sol_numpy = _solve("numpy_etd2", base_config, secant)
-    sol_acc = _solve("accelerate_etd2", base_config, secant)
-    assert np.isfinite(sol_acc).all()
-    assert sol_numpy.shape == sol_acc.shape
-    np.testing.assert_allclose(sol_numpy, sol_acc, rtol=1e-10, atol=1e-12)
-
-
 @pytest.mark.skipif(not config.has_mkl, reason="MKL not available")
-def test_2d_mkl_matches_numpy(base_config):
-    """MKL ETD2 on the 2D stitched matrix matches numpy ETD2 to round-off.
-
-    Measured bit-exact (134 steps, |state| ~ 2e11, max|delta| 0 at 1, 4 and 16
-    threads): ``MklApplyOff`` parallelises over rows and sums each row
-    serially, as ``ScipyApplyOff`` does, so the thread count does not reorder
-    the accumulation. The tolerance is margin for another MKL build rather
-    than a measured spread, and ``atol`` is what governs the 17 % of elements
-    below 1e-2. Both bounds stay far tighter than the D18 per-species bound,
-    which at 2e-7 would make this test vacuous.
-    """
-    sol_numpy = _solve("numpy_etd2", base_config)
-    sol_mkl = _solve("mkl_etd2", base_config)
-    assert sol_numpy.shape == sol_mkl.shape
+@pytest.mark.parametrize("secant", [False, "require"], ids=["paraxial", "coupled"])
+def test_2d_mkl_matches_cpu(base_config, secant):
+    """MKL ETD2 on the 2D stitched matrix matches the CPU kernels to round-off
+    (the two order the partial sums of a row differently)."""
+    sol_cpu = _solve("cpu_etd2", base_config, secant)
+    sol_mkl = _solve("mkl_etd2", base_config, secant)
     assert np.isfinite(sol_mkl).all()
-    np.testing.assert_allclose(sol_numpy, sol_mkl, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(sol_cpu, sol_mkl, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.skipif(not config.has_cuda, reason="CuPy not available")
-def test_2d_cuda_matches_numpy(base_config):
-    """CUDA ETD2 on the 2D stitched matrix matches numpy ETD2 to round-off."""
-    sol_numpy = _solve("numpy_etd2", base_config)
+def test_2d_cuda_matches_cpu(base_config):
+    """CUDA ETD2 on the 2D stitched matrix matches the CPU backend to round-off."""
+    sol_numpy = _solve("cpu_etd2", base_config)
     sol_cuda = _solve("cuda_etd2", base_config)
     assert np.isfinite(sol_cuda).all()
-    # cuSPARSE may reorder partial sums vs scipy CSR; widen tolerance.
+    # cuSPARSE reorders partial sums; widen tolerance.
     np.testing.assert_allclose(sol_numpy, sol_cuda, rtol=1e-9, atol=1e-10)
 
 
@@ -143,8 +119,8 @@ def test_2d_coupled_route_at_small_caps(base_config, cap):
     paraxial solve stays below the step error of the default path (4e-4 of
     the peak against ``dX_max / 4``), where the eigen and Schur bases of the
     coupling agree to 1e-6; at 10 deg the elongation itself shows."""
-    paraxial = _solve("numpy_etd2", base_config)
-    coupled = _solve("numpy_etd2", base_config, "require", cap)
+    paraxial = _solve("cpu_etd2", base_config)
+    coupled = _solve("cpu_etd2", base_config, "require", cap)
     assert np.isfinite(coupled).all()
     dist = np.abs(coupled - paraxial).max() / np.abs(paraxial).max()
     assert dist < {0.0: 4e-4, 1.0: 4e-4, 10.0: 1e-2}[cap]

@@ -1,7 +1,7 @@
 """Sparse-matrix checks the tests share.
 
 ``canonical_csr_problems`` is the one property a checksum cannot see:
-MKL and cuSPARSE both require sorted, duplicate-free CSR indices.
+cuSPARSE requires sorted, duplicate-free CSR indices.
 """
 
 from __future__ import annotations
@@ -28,9 +28,8 @@ def array_digest(arr) -> str:
 def sparse_digest(mat) -> dict:
     """Digest a scipy sparse matrix without disturbing it.
 
-    Copies before any canonicalisation: `sort_indices()` mutates in place and
-    MKL sparse handles hold raw pointers into the live `data`/`indices`
-    buffers, so sorting a matrix that a backend has bound corrupts that handle.
+    Copies before any canonicalisation: `sort_indices()` mutates in place, and
+    a matrix a caller still holds must not change under it.
 
     The copy is also why the digest says nothing about canonical form — the
     matrix it hashes is canonical whatever came in. That is the job of
@@ -51,7 +50,7 @@ def sparse_digest(mat) -> dict:
 def canonical_csr_problems(mat, label="matrix") -> list:
     """Every way `mat` is not a canonical CSR, as sentences. Empty when it is.
 
-    Canonical is what MKL and cuSPARSE assume of the buffers they bind: one
+    Canonical is what cuSPARSE assumes of the buffers it binds: one
     entry per `(row, column)`, columns ascending within a row.
     :func:`sparse_digest` sorts a copy before hashing, so it cannot detect
     unsorted indices.

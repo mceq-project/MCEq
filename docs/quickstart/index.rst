@@ -15,9 +15,12 @@ The installation via PyPi is the simplest method
 
    pip install MCEq
 
-Calculations can be accelerated with BLAS libraries. On macOS MCEq uses
-Apple Accelerate. On Linux and Windows MCEq uses Intel MKL if its runtime
-library ``libmkl_rt`` is installed in the Python environment, for example by
+Calculations run on MCEq's compiled multithreaded CPU kernels
+(``"cpu_etd2"``) on every platform; ``config.set_threads(n)`` sets their
+thread count. The Intel MKL backend (``"mkl_etd2"``) is used when selected,
+and by default on Windows, where the CPU kernels run on one thread, if its
+runtime library ``libmkl_rt`` is installed in the Python environment, for
+example by
 
 .. code-block::
 

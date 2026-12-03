@@ -1,12 +1,6 @@
 """ETD2RK and IMEX cascade solvers and the sparse/device backends of ETD2."""
 
-from MCEq.solvers.backends import (
-    CudaBackend,
-    accelerate_backend,
-    make_backend,
-    mkl_backend,
-    numpy_backend,
-)
+from MCEq.solvers.backends import CudaBackend, cpu_backend, make_backend, mkl_backend
 from MCEq.solvers.etd2 import TangentOperator, etd2_driver, solve_etd2
 from MCEq.solvers.imex import (
     ImexOperator,
@@ -25,7 +19,7 @@ __all__ = [
     "ImexStepper",
     "TangentOperator",
     "TangentSources",
-    "accelerate_backend",
+    "cpu_backend",
     "choose_integrator",
     "compile_carousel_schedule",
     "etd2_driver",
@@ -34,7 +28,6 @@ __all__ = [
     "imex_stepper",
     "make_backend",
     "mkl_backend",
-    "numpy_backend",
     "schedule_lpt",
     "solve_etd2",
 ]

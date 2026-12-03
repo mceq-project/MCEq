@@ -17,7 +17,7 @@ from MCEq.operators.secant_table import (
     run_mode,
 )
 
-KERNELS = ["numpy_etd2"] + [
+KERNELS = ["cpu_etd2"] + [
     k
     for k, ok in (("mkl_etd2", detect.has_mkl), ("cuda_etd2", detect.has_cuda))
     if ok()
