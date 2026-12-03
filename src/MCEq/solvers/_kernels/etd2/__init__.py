@@ -17,11 +17,6 @@ _base = os.path.dirname(os.path.abspath(__file__))
 _suffix = sysconfig.get_config_var("EXT_SUFFIX")
 assert _suffix is not None, "Shared lib suffix was not identified."
 
-# OpenMP workers sleep between calls instead of spinning, which would starve
-# the BLAS threads of the dense stages. The runtime reads it when it loads, so
-# it must be set before the library below; an explicit setting wins.
-os.environ.setdefault("OMP_WAIT_POLICY", "passive")
-
 _lib = None
 for _fn in os.listdir(_base):
     if "libetd2_kernels" in _fn and _fn.endswith(_suffix):
