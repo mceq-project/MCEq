@@ -56,8 +56,16 @@ def test_unit_table_is_plain_solve(mceq_sib21, tmp_path):
     plain, plain_grid = mceq_sib21._solution.copy(), mceq_sib21.grid_sol.copy()
     config.secant_1d_table = _ones(tmp_path / "ones.h5", mceq_sib21)
     mceq_sib21.solve(int_grid=[50.0, 300.0, 800.0])
-    np.testing.assert_allclose(mceq_sib21._solution, plain, rtol=1e-12, atol=0)
-    np.testing.assert_allclose(mceq_sib21.grid_sol, plain_grid, rtol=1e-12, atol=0)
+    # entries far below the flux scale carry rounding of order 1e-12 relative
+    np.testing.assert_allclose(
+        mceq_sib21._solution, plain, rtol=1e-12, atol=1e-12 * np.abs(plain).max()
+    )
+    np.testing.assert_allclose(
+        mceq_sib21.grid_sol,
+        plain_grid,
+        rtol=1e-12,
+        atol=1e-12 * np.abs(plain_grid).max(),
+    )
 
 
 @pytest.mark.parametrize("kernel", KERNELS)
