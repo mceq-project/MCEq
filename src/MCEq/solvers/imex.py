@@ -13,7 +13,11 @@ import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
 from MCEq import config
+from MCEq.operators.compiled import mode_pattern
 from MCEq.operators.legendre import backward_removal, dense_count
+from MCEq.solvers.backends import DerivativeProducts, cuda, make_spmm
+from MCEq.solvers.backends.host import left_matmul, parallel_slices, serial_dense_blas
+from MCEq.solvers.backends.imex_host import HostLevelKernel
 
 #: ARS(2,2,2) coefficients.
 GAMMA = 1.0 - 1.0 / np.sqrt(2.0)
@@ -34,17 +38,68 @@ def _to_host(a):
     return a if isinstance(a, np.ndarray) else a.get()
 
 
-def _offdiagonal(m):
-    """``m`` without its diagonal, CSR, explicit zeros dropped."""
-    m = sp.csr_matrix(m, copy=True)
-    m.setdiag(0)
-    m.eliminate_zeros()
-    return m
+def _rows(m):
+    """Row index of every stored entry of the CSR ``m``."""
+    return np.repeat(np.arange(m.shape[0]), np.diff(m.indptr))
 
 
-def _restrict(m, keep):
-    """CSR of the entries of ``m`` (COO) where ``keep``."""
-    return sp.csr_matrix((m.data[keep], (m.row[keep], m.col[keep])), shape=m.shape)
+def _restrict(m, keep, rows=None):
+    """CSR of the entries of the CSR ``m`` where ``keep``, in their order."""
+    rows = _rows(m) if rows is None else rows
+    indptr = np.zeros(m.shape[0] + 1, dtype=np.int64)
+    np.cumsum(np.bincount(rows[keep], minlength=m.shape[0]), out=indptr[1:])
+    return sp.csr_matrix((m.data[keep], m.indices[keep], indptr), shape=m.shape)
+
+
+def _offdiagonal(m, N, name):
+    """``m`` without its diagonal and explicit zeros, CSR with sorted indices;
+    raises if an entry couples two of the ``N``-state mode blocks."""
+    m = sp.csr_matrix(m)
+    if not m.has_sorted_indices:
+        m = m.sorted_indices()
+    rows = _rows(m)
+    if np.any(rows // N != m.indices // N):
+        raise ValueError(f"ImexOperator: {name} couples the angular modes")
+    return _restrict(m, (rows != m.indices) & (m.data != 0), rows)
+
+
+def _inverse(K, xp):
+    """Inverses of the stacked matrices ``K``, on the host in slices on the thread pool."""
+    if xp is not np:
+        return xp.linalg.inv(K)
+    out = np.empty_like(K)
+
+    def part(a, b):
+        out[a:b] = np.linalg.inv(K[a:b])
+
+    parallel_slices(part, len(K))
+    return out
+
+
+def _dots(V, v, xp):
+    """``V @ v``, on the host summed over column slices."""
+    if xp is not np:
+        return V @ v
+    parts = np.zeros((max(1, int(config.threads)), len(V)))
+    slot = iter(range(len(parts)))
+
+    def part(a, b):
+        parts[next(slot)] = V[:, a:b] @ v[a:b]
+
+    parallel_slices(part, v.size, 1 << 16)
+    return parts.sum(axis=0)
+
+
+def _sub_combination(v, V, h, xp):
+    """``v -= V.T @ h`` in place, on the host over column slices."""
+    if xp is not np:
+        v -= V.T @ h
+        return
+
+    def part(a, b):
+        v[a:b] -= h @ V[:, a:b]
+
+    parallel_slices(part, v.size, 1 << 16)
 
 
 class ImexOperator:
@@ -68,30 +123,31 @@ class ImexOperator:
     def __init__(
         self, int_m, dec_m, band, light, species, n_k=1, mix=None, coupling=None, xp=np
     ):
-        asarray, csr = _device(xp)
+        asarray = _device(xp)[0]
         self.xp, self.n_k = xp, n_k
+        # dense mode algebra: threaded on the host, one GEMM on the device
+        self._lmm = left_matmul if xp is np else cuda.left_matmul
         self.N = N = int_m.shape[0] // n_k
         d_int = int_m.diagonal() + band.diagonal()
         self.d_int = asarray(d_int.reshape(n_k, N))
         self.d_dec = asarray(dec_m.diagonal().reshape(n_k, N))
 
-        for name, m in (("int_m", int_m), ("dec_m", dec_m), ("band", band)):
-            c = sp.coo_matrix(m)
-            if np.any(c.row // N != c.col // N):
-                raise ValueError(f"ImexOperator: {name} couples the angular modes")
-        int_off = _offdiagonal(int_m).tocoo()
+        int_off = _offdiagonal(int_m, N, "int_m")
         # implicit: transfers inside a species (continuous losses, redistribution) and inside the light sector
-        r, c = int_off.row % N, int_off.col % N
+        rows = _rows(int_off)
+        r, c = rows % N, int_off.indices % N
         species = np.asarray(species)
         light = np.asarray(light, dtype=bool)
         stiff = (species[r] == species[c]) | (light[r] & light[c])
-        self.int_imp = _restrict(int_off, stiff)
-        self.int_exp = _restrict(int_off, ~stiff)
-        self.dec_off = _offdiagonal(dec_m)
-        self.band_off = _offdiagonal(band)
-        self._dev = {
-            name: csr(getattr(self, name))
-            for name in ("int_imp", "int_exp", "dec_off", "band_off")
+        self.int_imp = _restrict(int_off, stiff, rows)
+        self.int_exp = _restrict(int_off, ~stiff, rows)
+        self.dec_off = _offdiagonal(dec_m, N, "dec_m")
+        self.band_off = _offdiagonal(band, N, "band")
+
+        self._products = {
+            "implicit": make_spmm(xp, self.int_imp, self.dec_off, n_k),
+            "int_exp": make_spmm(xp, self.int_exp, n_k=n_k),
+            "band_off": make_spmm(xp, self.band_off, n_k=n_k),
         }
 
         self.mix = None if mix is None else asarray(mix)
@@ -102,23 +158,26 @@ class ImexOperator:
             self._low_dev = asarray(self.low)
 
     def coupled(self, x):
-        """The operand ``S x`` of the transport, mode-major."""
+        """The operand ``S x`` of the transport, mode-major: ``T_P`` added on the low-energy states."""
         if self.T_P is None:
             return x
         xs = x.copy()
         low = self._low_dev
-        xs[: self.T_P.shape[0], low] += self.xp.tensordot(self.T_P, x[:, low], axes=1)
+        xs[: self.T_P.shape[0], low] += self._lmm(self.T_P, x[:, low])
         return xs
 
-    def _mixed(self, y):
+    def _mix(self, y):
+        """The backward-removal mixing of the leading modes of ``y``, in place."""
         if self.mix is not None:
-            n_D = self.mix.shape[0]
-            y[:n_D] = self.xp.tensordot(self.mix, y[:n_D], axes=1)
+            lead = y[: self.mix.shape[0]]
+            self._lmm(self.mix, lead, out=lead)
         return y
 
-    def _apply(self, name, xs):
+    def _apply(self, name, xs, ri=0.0, out=None):
+        """``name`` applied to ``xs``, or added to ``out``; ``"implicit"`` is ``int_imp + ri dec_off``."""
         flat = xs.reshape(self.n_k * self.N, -1)
-        return (self._dev[name] @ flat).reshape(xs.shape)
+        acc = None if out is None else out.reshape(flat.shape)
+        return self._products[name].product(flat, ri, acc).reshape(xs.shape)
 
     @staticmethod
     def _diagonal(d, xs):
@@ -126,23 +185,24 @@ class ImexOperator:
         return d.reshape(d.shape + (1,) * (xs.ndim - 2)) * xs
 
     def implicit(self, x, ri):
-        """``F_imp(x)`` at inverse density ``ri``."""
+        """``F_I(x) = J x`` at inverse density ``ri``:
+        ``M (int_imp + ri dec_off) Sx + band_off Sx + (d_int + ri d_dec) Sx``, ``M`` the backward-removal
+        mixing and ``S`` the sec(theta) coupling (:meth:`coupled`)."""
         xs = self.coupled(x)
-        produced = self._apply("int_imp", xs) + ri * self._apply("dec_off", xs)
-        return (
-            self._diagonal(self.d_int + ri * self.d_dec, xs)
-            + self._mixed(produced)
-            + self._apply("band_off", xs)
-        )
+        out = self._mix(self._apply("implicit", xs, ri))
+        self._apply("band_off", xs, out=out)
+        out += self._diagonal(self.d_int + ri * self.d_dec, xs)
+        return out
 
     def explicit(self, x, ri, sources=None):
-        """``F_exp(x)``: hadronic production (``ri`` unused), plus the :class:`TangentSources` ``sources``."""
+        """``F_E(x) = M int_exp Sx``, the hadronic production (``ri`` unused), plus the :class:`TangentSources`
+        ``sources``."""
         xs = self.coupled(x)
         produced = self._apply("int_exp", xs)
         if sources is None:
-            return self._mixed(produced)
+            return self._mix(produced)
         off, diagonal = sources.terms(xs)
-        return self._mixed(produced + off) + diagonal
+        return self._mix(produced + off) + diagonal
 
     def state_parts(self, *names):
         """The parts ``names`` on one state-level pattern with per-mode values.
@@ -150,14 +210,9 @@ class ImexOperator:
         Returns ``(rows, cols, values)``: the union of the parts' entries over all mode blocks, sorted by
         ``(row, col)``, and their values ``(len(names), nnz, n_k)``.
         """
-        N = self.N
-        coos = [getattr(self, name).tocoo() for name in names]
-        keys = [(m.row % N) * N + (m.col % N) for m in coos]
-        uniq = np.unique(np.concatenate(keys))
-        values = np.zeros((len(names), len(uniq), self.n_k))
-        for k, (m, key) in enumerate(zip(coos, keys)):
-            values[k, np.searchsorted(uniq, key), m.row // N] = m.data
-        return uniq // N, uniq % N, values
+        indptr, cols, values = mode_pattern([getattr(self, n) for n in names], self.n_k)
+        rows = np.repeat(np.arange(self.N), np.diff(indptr))
+        return rows, cols, np.ascontiguousarray(values.transpose(0, 2, 1))
 
 
 class TangentSources:
@@ -174,48 +229,40 @@ class TangentSources:
     """
 
     def __init__(self, tangent, op):
-        asarray, csr = _device(op.xp)
-        mats = [sp.csr_matrix(m) for m in tangent._mats]
-        self.n, self.curvature = len(mats), bool(tangent.curvature)
+        self.n, self.curvature = len(tangent._mats), bool(tangent.curvature)
         self.groups = int(getattr(tangent, "groups", 1))
         self.width = 1 + self.n * (2 if self.curvature else 1) + int(tangent.extra)
         self.dim = op.n_k * op.N
-        offs = [_offdiagonal(m) for m in mats]
-        self.diagonal = asarray(
-            np.stack([m.diagonal() for m in mats], axis=1)
-        )  # (dim, n)
-        self.stacked = csr(sp.vstack(offs, format="csr"))  # (n dim, dim)
-        self.block = csr(sp.block_diag(offs, format="csr")) if self.curvature else None
+        self.G = DerivativeProducts(tangent._mats, op.xp, op.n_k)
         self.xp = op.xp
-
-    def _per_parameter(self, flat):
-        """``(n dim, groups)`` -> ``(dim, groups, n)``."""
-        return flat.reshape(self.n, self.dim, self.groups).transpose(1, 2, 0)
 
     def terms(self, xs):
         """``(off, diagonal)`` source terms for the coupled operand ``xs`` ``(n_k, N, K)``."""
-        xp, n = self.xp, self.n
+        xp, n, G = self.xp, self.n, self.G
         x = xs.reshape(self.dim, self.groups, self.width)
         off, diagonal = xp.zeros_like(x), xp.zeros_like(x)
-        phi = x[:, :, 0]
-        off[:, :, 1 : 1 + n] = self._per_parameter(self.stacked @ phi)
-        diagonal[:, :, 1 : 1 + n] = self.diagonal[:, None, :] * phi[:, :, None]
+        phi, psi = x[:, :, 0], x[:, :, 1 : 1 + n]
+        for k in range(n):  # G_k S phi; second derivatives 2 G_k S psi_k
+            off[:, :, 1 + k] = G.off(k, phi)
+            if self.curvature:
+                off[:, :, 1 + n + k] = 2.0 * G.off(k, psi[:, :, k])
+        diagonal[:, :, 1 : 1 + n] = G.diagonal[:, None, :] * phi[:, :, None]
         if self.curvature:
-            psi = x[:, :, 1 : 1 + n]
-            flat = psi.transpose(2, 0, 1).reshape(n * self.dim, self.groups)
-            off[:, :, 1 + n : 1 + 2 * n] = 2.0 * self._per_parameter(self.block @ flat)
-            diagonal[:, :, 1 + n : 1 + 2 * n] = 2.0 * self.diagonal[:, None, :] * psi
+            diagonal[:, :, 1 + n : 1 + 2 * n] = 2.0 * G.diagonal[:, None, :] * psi
         return off.reshape(xs.shape), diagonal.reshape(xs.shape)
 
 
 class LevelSweep:
-    """Exact solve of the lower part of ``I - c J`` (``J`` the implicit part): the GMRES preconditioner.
+    """Exact solve of the lower part of ``I - c J`` (``J`` the implicit part): the GMRES preconditioner
+    (:ref:`preconditioner <imex-sweep>`).
 
     The transfer graph of the implicit part (column feeds row) is cut into strongly connected components, taken in
     topological order, with the states inside a component in descending total energy. The entries inside a
     component that go up in that order are left out; the rest is lower block-triangular. States are grouped into
     levels (longest path in the graph) that are solved together: each state is one block over the modes,
-    diagonal outside the sec(theta) corner and dense ``n_P x n_P`` inside it.
+    diagonal outside the sec(theta) corner and dense ``n_P x n_P`` inside it. The sweep runs in a compiled
+    kernel: :class:`~MCEq.solvers.backends.imex_host.HostLevelKernel` or, on CuPy operators,
+    :class:`~MCEq.solvers.backends.imex_cuda.CudaLevelKernel`.
 
     Args:
       op: an :class:`ImexOperator`.
@@ -224,7 +271,7 @@ class LevelSweep:
 
     def __init__(self, op, e_tot):
         self.op, self.xp = op, op.xp
-        asarray, csr = _device(self.xp)
+        asarray = _device(self.xp)[0]
         N = op.N
         rows, cols, (va, vd) = op.state_parts("int_imp", "dec_off")
         b_rows, b_cols, (vb,) = op.state_parts("band_off")
@@ -244,33 +291,23 @@ class LevelSweep:
         def lower(rows, cols, *values):
             """Entries from earlier levels in level order: ``(indptr, cols, *values)``."""
             r, c = self.inv_perm[rows], self.inv_perm[cols]
-            keep = lvl[c] < lvl[r]
-            order = np.lexsort((c[keep], r[keep]))
-            r, c = r[keep][order], c[keep][order]
+            keep = np.flatnonzero(lvl[c] < lvl[r])
+            idx = keep[np.lexsort((c[keep], r[keep]))]
+            r, c = r[idx], c[idx]
             indptr = np.searchsorted(r, np.arange(N + 1))
-            return (indptr, c, *(asarray(v[keep][order]) for v in values))
+            return (indptr, c, *(asarray(v[idx]) for v in values))
 
-        # the mixed group (EM/lepton transfers + decays) and the band, which keeps the direction
-        self._mixed = lower(rows, cols, va, vd)
-        self._band = lower(b_rows, b_cols, vb)
+        # p: entries (va + ri vd) of the mixed group (EM/lepton transfers + decays), which go through the
+        # backward-removal mixing; q: the loss band, which keeps the direction
+        self._group_p = lower(rows, cols, va, vd)
+        self._group_q = lower(b_rows, b_cols, vb)
         self.corner = None
         if op.T_P is not None:
             low = np.zeros(N, dtype=bool)
             low[op.low] = True
-            in_corner = low[self.perm]
-            self.corner = np.flatnonzero(in_corner)
-            slot = np.full(N, -1)
-            slot[self.corner] = np.arange(len(self.corner))
-            self._corner_slices = []
-            for a, b in self.levels:
-                local = np.flatnonzero(in_corner[a:b])
-                self._corner_slices.append(
-                    (asarray(local), asarray(slot[a + local])) if len(local) else None
-                )
-        self._prepared = None
-        self._kernel = self._slices = None
+            self.corner = np.flatnonzero(low[self.perm])
         if self.xp is np:
-            self._slices = [self._level_slices(a, b, csr) for a, b in self.levels]
+            self._kernel = HostLevelKernel(self)
         else:
             from MCEq.solvers.backends.imex_cuda import CudaLevelKernel
 
@@ -303,102 +340,39 @@ class LevelSweep:
         bounds = np.searchsorted(lvl[perm], np.arange(lvl.max() + 2))
         return perm, list(zip(bounds[:-1].tolist(), bounds[1:].tolist()))
 
-    def _level_slices(self, a, b, csr):
-        """Device data of one level: entry columns, values and a row-sum selector for each group."""
-        xp = self.xp
-        out = {}
-        for name, (indptr, cols, *vals) in (
-            ("mixed", self._mixed),
-            ("band", self._band),
-        ):
-            p0, p1 = indptr[a], indptr[b]
-            if p1 == p0:
-                out[name] = None
-                continue
-            rows = csr(
-                (
-                    xp.ones(p1 - p0),
-                    xp.arange(p1 - p0),
-                    xp.asarray(indptr[a : b + 1] - p0),
-                ),
-                shape=(b - a, p1 - p0),
-            )
-            out[name] = (rows, xp.asarray(cols[p0:p1]), *(v[p0:p1] for v in vals))
-        return out
-
     def prepare(self, c, ri):
-        """Set the step: ``c = gamma h`` and inverse density ``ri``."""
+        """Set the step: ``c = gamma h`` and inverse density ``ri`` (:ref:`preconditioner <imex-sweep>`)."""
         xp, op = self.xp, self.op
-        d = (op.d_int + ri * op.d_dec).T[xp.asarray(self.perm)]  # (N, n_k), level order
+        d = (op.d_int + ri * op.d_dec).T[
+            xp.asarray(self.perm)
+        ]  # d_int + ri d_dec, (N, n_k) in level order
         den = 1.0 - c * d
         w = d / den
         kinv = None
         if self.corner is not None:
             n_P = op.T_P.shape[0]
             wc = w[xp.asarray(self.corner), :n_P]
-            K = xp.eye(n_P)[None] - c * op.T_P[None, :, :n_P] * wc[:, None, :]
-            if self._kernel is not None:  # preconditioner only: the kernel's precision
-                K = K.astype(self._kernel.dtype)
-            kinv = xp.linalg.inv(K)
-        self._prepared = (c, ri, den, w, kinv)
-        if self._kernel is not None:
-            self._kernel.set_step(self._prepared)
+            # corner block K = I - c T_P diag(w) on the leading n_P modes, inverted in the kernel's precision
+            # (it serves the preconditioner only)
+            corner_K = xp.eye(n_P)[None] - c * op.T_P[None, :, :n_P] * wc[:, None, :]
+            kinv = _inverse(corner_K.astype(self._kernel.dtype), xp)
+        self._kernel.set_step((c, ri, den, w, kinv))
 
     def solve(self, rhs):
         """Solve the lower system for a mode-major ``rhs`` ``(n_k, N)`` or ``(n_k, N, K)``; returns the same layout."""
         xp = self.xp
         b = xp.moveaxis(rhs.reshape(rhs.shape[:2] + (-1,)), 0, 1)[xp.asarray(self.perm)]
-        if self._kernel is not None:
-            x = self._kernel(b)
-        else:
-            x = self._solve_levels(b)
+        x = self._kernel(b)
         return xp.moveaxis(x[xp.asarray(self.inv_perm)], 0, 1).reshape(rhs.shape)
 
-    def _solve_levels(self, b):
-        """Array version of the sweep: ``b`` and the result ``(N, n_k, K)`` in level order."""
-        xp, op = self.xp, self.op
-        c, ri, den, w, kinv = self._prepared
-        x, xs = xp.zeros_like(b), xp.zeros_like(b)
-        n_cols = b.shape[2]
-        for k, (a, e) in enumerate(self.levels):
-            lv = self._slices[k]
-            r = b[a:e]
-            if lv["mixed"] is not None:
-                rows, cols, va, vd = lv["mixed"]
-                terms = (va + ri * vd)[:, :, None] * xs[cols]
-                prod = (rows @ terms.reshape(len(cols), -1)).reshape(e - a, -1, n_cols)
-                if op.mix is not None:
-                    n_D = op.mix.shape[0]
-                    prod[:, :n_D] = xp.einsum("ij,rjk->rik", op.mix, prod[:, :n_D])
-                r = r + c * prod
-            if lv["band"] is not None:
-                rows, cols, vb = lv["band"]
-                terms = vb[:, :, None] * xs[cols]
-                r = r + c * (rows @ terms.reshape(len(cols), -1)).reshape(
-                    e - a, -1, n_cols
-                )
-            z = r / den[a:e, :, None]
-            x[a:e] = z
-            xs[a:e] = z
-            corner = self._corner_slices[k] if self.corner is not None else None
-            if corner is not None:
-                local, slot = corner
-                n_P = op.T_P.shape[0]
-                u = xp.einsum("pl,rlk->rpk", op.T_P, z[local])
-                y = xp.einsum("rij,rjk->rik", kinv[slot], u)
-                xc = z[local]
-                xc[:, :n_P] += c * w[a + local, :n_P, None] * y
-                x[a + local] = xc
-                xc = xc.copy()
-                xc[:, :n_P] += y
-                xs[a + local] = xc
-        return x
 
-
-def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np):
+def gmres(
+    apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np, work=None
+):
     """Right-preconditioned restarted GMRES on arrays of any shape and module ``xp``.
 
     Returns ``(x, iterations)``; stops at ``|b - apply(x)| <= rtol |b|`` or after ``maxiter`` iterations.
+    ``work``: a dict that keeps the Krylov bases between calls.
     """
     shape = b.shape
     b = b.ravel()
@@ -407,8 +381,13 @@ def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np)
     if b_norm == 0.0:
         return x.reshape(shape), 0
     its = 0
-    V = xp.empty((restart + 1, b.size), dtype=b.dtype)
-    Z = xp.empty((restart, b.size), dtype=b.dtype)
+    work = {} if work is None else work
+    if work.get("shape") != (restart, b.size, b.dtype):
+        work.clear()
+        work["shape"] = (restart, b.size, b.dtype)
+        work["V"] = xp.empty((restart + 1, b.size), dtype=b.dtype)
+        work["Z"] = xp.empty((restart, b.size), dtype=b.dtype)
+    V, Z = work["V"], work["Z"]
     while True:
         r = b - apply(x.reshape(shape)).ravel()
         beta = float(xp.linalg.norm(r))
@@ -417,16 +396,19 @@ def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np)
         H = np.zeros((restart + 1, restart))
         g = np.zeros(restart + 1)
         g[0] = beta
-        V[0] = r / beta
+        xp.divide(r, beta, out=V[0])
         for j in range(restart):
             Z[j] = precond(V[j].reshape(shape)).ravel()
             v = apply(Z[j].reshape(shape)).ravel()
+            h = 0.0
             for _ in range(2):  # classical Gram-Schmidt, reorthogonalized
-                h = V[: j + 1] @ v
-                v -= V[: j + 1].T @ h
-                H[: j + 1, j] += _to_host(h)
-            H[j + 1, j] = float(xp.linalg.norm(v))
-            V[j + 1] = v / H[j + 1, j]
+                h_k = _dots(V[: j + 1], v, xp)
+                _sub_combination(v, V[: j + 1], h_k, xp)
+                h = h + h_k
+            # the Hessenberg column and the norm in one transfer
+            col = _to_host(xp.concatenate([h, xp.linalg.norm(v)[None]]))
+            H[: j + 1, j], H[j + 1, j] = col[:-1], col[-1]
+            xp.divide(v, H[j + 1, j], out=V[j + 1])
             its += 1
             y = np.linalg.lstsq(H[: j + 2, : j + 1], g[: j + 2], rcond=None)[0]
             res = np.linalg.norm(H[: j + 2, : j + 1] @ y - g[: j + 2])
@@ -436,8 +418,8 @@ def gmres(apply, b, precond, x0=None, rtol=1e-8, restart=40, maxiter=400, xp=np)
 
 
 class ImexStepper:
-    """ARS(2,2,2) steps of ``dPhi/dX = F_imp + F_exp`` (:class:`ImexOperator`) with GMRES / :class:`LevelSweep`
-    stage solves.
+    """ARS(2,2,2) steps of ``dPhi/dX = F_I + F_E`` (:class:`ImexOperator`, :ref:`solver-math` "IMEX step") with
+    GMRES / :class:`LevelSweep` stage solves.
 
     Args:
       op: an :class:`ImexOperator`.
@@ -451,21 +433,31 @@ class ImexStepper:
     def __init__(self, op, e_tot, rtol=1e-8, gpu=None):
         self.op, self.rtol, self.gpu = op, rtol, gpu
         self.sweep = LevelSweep(op, e_tot)
+        self._work = {}  # GMRES bases, kept across solves
         self.tangent = None
         self.iterations = []
 
     def _solve(self, rhs, c, ri, x0):
         """``(I - c J) x = rhs``, every column scaled to unit norm (the columns are independent systems)."""
         op = self.op
-        scale = op.xp.linalg.norm(rhs.reshape(op.n_k * op.N, -1), axis=0)
-        scale[scale == 0.0] = 1.0
+        xp, cols = op.xp, rhs.reshape(op.n_k * op.N, -1)
+        scale = xp.sqrt((cols * cols).sum(axis=0))
+        scale = xp.where(scale == 0.0, 1.0, scale)
+
+        def apply(v):
+            out = op.implicit(v, ri)
+            out *= -c
+            out += v
+            return out
+
         x, its = gmres(
-            lambda v: v - c * op.implicit(v, ri),
+            apply,
             rhs / scale,
             self.sweep.solve,
             x0=None if x0 is None else x0 / scale,
             rtol=self.rtol,
             xp=op.xp,
+            work=self._work,
         )
         self.iterations.append(its)
         return x * scale
@@ -474,14 +466,14 @@ class ImexStepper:
         """Advance the mode-major state ``phi`` by ``h`` at inverse density ``ri``."""
         c = GAMMA * h
         self.sweep.prepare(c, ri)
-        explicit_1 = self.op.explicit(phi, ri, self.tangent)
-        stage_2 = self._solve(phi + c * explicit_1, c, ri, x0=phi)
-        explicit_2 = self.op.explicit(stage_2, ri, self.tangent)
-        implicit_2 = self.op.implicit(stage_2, ri)
-        rhs_3 = phi + h * (
-            DELTA * explicit_1 + (1.0 - DELTA) * explicit_2 + (1.0 - GAMMA) * implicit_2
-        )
-        return self._solve(rhs_3, c, ri, x0=stage_2)
+        # (I - c J) Y = phi + c F_E(phi)
+        F_E0 = self.op.explicit(phi, ri, self.tangent)
+        Y = self._solve(phi + c * F_E0, c, ri, x0=phi)
+        # (I - c J) phi_next = phi + h [delta F_E(phi) + (1 - delta) F_E(Y) + (1 - gamma) J Y]
+        F_EY = self.op.explicit(Y, ri, self.tangent)
+        JY = self.op.implicit(Y, ri)
+        rhs = phi + h * (DELTA * F_E0 + (1.0 - DELTA) * F_EY + (1.0 - GAMMA) * JY)
+        return self._solve(rhs, c, ri, x0=Y)
 
 
 def _device_context(stepper):
@@ -511,7 +503,7 @@ def imex_driver(nsteps, dX, rho_inv, stepper, phi, grid_idcs=(), tangent=None):
     phi = np.asarray(phi, dtype=np.float64)
     snapshots = {int(k) for k in grid_idcs}
     grid_sol = []
-    with _device_context(stepper):
+    with _device_context(stepper), serial_dense_blas(op.xp):
         stepper.tangent = None if tangent is None else TangentSources(tangent, op)
         x = op.xp.asarray(phi.reshape((op.n_k, op.N) + phi.shape[1:]))
         for k in range(nsteps):
