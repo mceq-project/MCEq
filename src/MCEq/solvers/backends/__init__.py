@@ -26,7 +26,7 @@ def make_backend(op, kernel, dtype=np.float64, device_id=0, operator_dtype=None)
     """Backend of the compiled operator ``op`` for ``kernel``, a name of
     :data:`MCEq.config.detect.KERNELS` or its alias; ``device_id`` and
     ``operator_dtype`` apply to CUDA only."""
-    name = detect.ALIASES.get(kernel.lower(), kernel.lower())
+    name = detect.kernel_name(kernel)
     if name == "cpu_etd2":
         return cpu_backend(op, dtype)
     if name == "mkl_etd2":

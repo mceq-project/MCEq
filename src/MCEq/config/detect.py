@@ -88,6 +88,17 @@ def has_cuda():
         return False
 
 
+def kernel_name(value):
+    """``value`` of ``config.kernel_config`` as a name of :data:`KERNELS`:
+    aliases mapped and ``"auto"`` resolved. Unlike :func:`resolve_kernel` a
+    named kernel is not probed, so its backend reports a missing capability.
+    An assigned ``config.kernel_config`` is the plain string, so every reader
+    goes through this function.
+    """
+    name = ALIASES.get(str(value).lower(), str(value).lower())
+    return resolve_kernel(name) if name == "auto" else name
+
+
 def resolve_kernel(requested):
     """Map a `kernel_config` value onto the kernel that will actually run.
 
