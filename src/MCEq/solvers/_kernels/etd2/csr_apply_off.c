@@ -200,7 +200,8 @@
         G = G < n_k ? G : n_k;                                                     \
         args_##SUF a = {blk, nblk, K, ri_step, acc, n_k, n_state, G, a_stride,     \
                         b_stride, ap, bp, ai, bi, ax, bx, ri, x, out};             \
-        for_blocks(nblk * ((n_k + G - 1) / G), nthr, block_##SUF, &a);             \
+        const double work = (double)(ap[n_state] + bp[n_state] + n_state) * n_k * K; \
+        for_blocks(nblk * ((n_k + G - 1) / G), nthr, work, block_##SUF, &a);       \
         return 0;                                                                  \
     }
 

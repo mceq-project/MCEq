@@ -166,19 +166,114 @@ def _available_cpus():
     return os.cpu_count() or 1
 
 
+def _cpu_list(text):
+    """CPU ids of a Linux cpulist such as ``"0-7,16"``."""
+    ids = set()
+    for part in text.strip().split(","):
+        if part:
+            lo, _, hi = part.partition("-")
+            ids.update(range(int(lo), int(hi or lo) + 1))
+    return ids
+
+
+def _performance_cpus_linux(sysfs="/sys/devices"):
+    """Ids of the performance cores: Intel hybrid (``cpu_core`` PMU) or the
+    largest ``cpu_capacity`` (ARM big.LITTLE); None if all cores are alike."""
+    try:
+        with open(f"{sysfs}/cpu_core/cpus") as f:
+            return _cpu_list(f.read())
+    except (OSError, ValueError):
+        pass
+    root = f"{sysfs}/system/cpu"
+    capacity = {}
+    try:
+        for name in os.listdir(root):
+            if name.startswith("cpu") and name[3:].isdigit():
+                with open(f"{root}/{name}/cpu_capacity") as f:
+                    capacity[int(name[3:])] = int(f.read())
+    except (OSError, ValueError):
+        return None
+    if len(set(capacity.values())) < 2:
+        return None
+    top = max(capacity.values())
+    return {cpu for cpu, c in capacity.items() if c == top}
+
+
+def _performance_cores_macos():
+    """Logical CPUs of performance level 0 (Apple silicon), else None."""
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        n, size = ctypes.c_int(0), ctypes.c_size_t(ctypes.sizeof(ctypes.c_int))
+        if libc.sysctlbyname(
+            b"hw.perflevel0.logicalcpu", ctypes.byref(n), ctypes.byref(size), None, 0
+        ):
+            return None
+    except (OSError, AttributeError):
+        return None
+    return n.value or None
+
+
+def _performance_cores_windows():
+    """Logical CPUs of the highest efficiency class (GetSystemCpuSetInformation), else None."""
+    import ctypes
+
+    try:
+        kernel32 = ctypes.windll.kernel32
+        size = ctypes.c_ulong(0)
+        kernel32.GetSystemCpuSetInformation(None, 0, ctypes.byref(size), None, 0)
+        buf = ctypes.create_string_buffer(size.value)
+        if not kernel32.GetSystemCpuSetInformation(
+            buf, size, ctypes.byref(size), None, 0
+        ):
+            return None
+    except (OSError, AttributeError):
+        return None
+    # SYSTEM_CPU_SET_INFORMATION: Size (DWORD), Type (DWORD), ..., EfficiencyClass at byte 18
+    classes, off, raw = [], 0, buf.raw[: size.value]
+    while off + 19 <= len(raw):
+        entry = int.from_bytes(raw[off : off + 4], "little")
+        if entry < 19:
+            return None
+        classes.append(raw[off + 18])
+        off += entry
+    if len(set(classes)) < 2:
+        return None
+    return classes.count(max(classes))
+
+
+def _performance_core_count():
+    """CPUs of this process that are performance cores on a hybrid CPU, else
+    all of them (``_available_cpus``)."""
+    available = _available_cpus()
+    if sys.platform == "darwin":
+        n = _performance_cores_macos()
+    elif sys.platform == "win32":
+        n = _performance_cores_windows()
+    else:
+        fast = _performance_cpus_linux()
+        if fast is not None and hasattr(os, "sched_getaffinity"):
+            fast &= os.sched_getaffinity(0)
+        n = len(fast) if fast else None
+    return min(n, available) if n else available
+
+
 def _default_threads():
     """Solver and BLAS threads to use: an explicit thread count in the environment,
-    else ``min(16, cpus)`` over the CPUs this process may run on.
+    else ``min(16, cpus)`` over the performance cores this process may run on
+    (all its CPUs unless the CPU is hybrid).
     """
     for var in ("MKL_NUM_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         value = os.environ.get(var, "")
         if value.isdigit() and int(value) > 0:
             return int(value)
-    return min(16, _available_cpus())
+    return min(16, _performance_core_count())
 
 
-#: Thread count of the CPU kernels and the BLAS pools; change with
-#: ``MCEq.config.set_threads(n)``.
+#: Thread count of the CPU kernels and the BLAS pools: the performance cores of
+#: a hybrid CPU (all cores otherwise), at most 16; change with
+#: ``MCEq.config.set_threads(n)`` or ``OMP_NUM_THREADS``.
 threads = _default_threads()
 
 # =========================================================================

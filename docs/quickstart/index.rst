@@ -16,8 +16,9 @@ The installation via PyPi is the simplest method
    pip install MCEq
 
 Calculations run on MCEq's compiled multithreaded CPU kernels
-(``"cpu_etd2"``) on every platform; ``config.set_threads(n)`` sets their
-thread count. The Intel MKL backend (``"mkl_etd2"``) is used when selected,
+(``"cpu_etd2"``) on every platform, by default on the performance cores of a
+hybrid CPU (Apple silicon, Intel hybrid, ARM big.LITTLE) and on at most 16;
+``config.set_threads(n)`` or ``OMP_NUM_THREADS`` sets their thread count. The Intel MKL backend (``"mkl_etd2"``) is used when selected,
 and by default on Windows, where the CPU kernels run on one thread, if its
 runtime library ``libmkl_rt`` is installed in the Python environment, for
 example by

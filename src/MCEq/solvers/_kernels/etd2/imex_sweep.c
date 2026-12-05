@@ -215,10 +215,11 @@ MCEQ_EXPORT int imex_sweep_f64(int n_lev, const int *lev, int nk, int K, int nD,
         s.n = n;
         s.mch = (nk + chunks - 1) / chunks;
         s.nch = (nk + s.mch - 1) / s.mch;
-        for_blocks(n * s.nch, nw, gather_item, &s);
+        for_blocks(n * s.nch, nw, (double)nw * WORK_PER_WORKER, gather_item, &s);
         const int nblk = n < max_blk ? n : max_blk;
         s.rows = (n + nblk - 1) / nblk;
-        for_blocks((n + s.rows - 1) / s.rows, nw, finish_block, &s);
+        for_blocks((n + s.rows - 1) / s.rows, nw, (double)nw * WORK_PER_WORKER,
+                   finish_block, &s);
     }
     free(buf);
     return 0;

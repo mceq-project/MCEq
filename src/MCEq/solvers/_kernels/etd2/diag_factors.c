@@ -80,6 +80,7 @@ MCEQ_EXPORT int etd2_diag_factors(int dim, int K, int per_lane, double phi1_smal
     const int rows = 1 + BLOCK_ELEMS / (K > 0 ? K : 1);
     factor_args a = {dim,   K,     per_lane, rows, phi1_small, phi2_small, h,
                      ri,    d_int, d_dec,    eD,   hphi1,      hphi2};
-    for_blocks((dim + rows - 1) / rows, nthr, factor_block, &a);
+    /* exp, expm1 and the phi quotients: about 32 multiply-adds per element */
+    for_blocks((dim + rows - 1) / rows, nthr, 32.0 * dim * K, factor_block, &a);
     return 0;
 }
