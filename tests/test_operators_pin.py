@@ -462,13 +462,8 @@ def _pruned_digest(matrix):
 def test_int_m_is_the_sum_of_the_hadronic_part_and_the_loss_band(mceq_sib21):
     """The D27 split, bitwise, on the operator the fixture built.
 
-    ``int_m`` is not reassembled from the two halves — the accumulation that
-    produces it is untouched and the halves are read off it — so what this
-    states is that the two exposed operators really are its parts, which no
-    ``operators*`` digest can see. fp64 here (``floatlen`` None); the sum is
-    fp64 because ``dEdx_band`` is, and the band is deliberately *not* cast to
-    ``grid.dtype`` first: ``block += band`` rounds the promoted sum once, and a
-    cast band would round twice and move about one entry in 3000 at float32.
+    The band stays in fp64 until the sum is cast to the matrix dtype.
+    Casting it first would round twice on a float32 grid.
     """
     mb = mceq_sib21.matrix_builder
     int_m, hadr, band = mb.int_m, mb.int_m_hadr, mb.dEdx_band
@@ -623,6 +618,42 @@ def _toy_sec_ops(dim=6, n_k=2):
         "Vi": np.eye(n_p),
         "lam": np.ones(n_p),
     }
+
+
+def test_single_mode_pattern_is_canonical_and_independent():
+    from MCEq.operators.compiled import mode_pattern
+
+    # Unsorted columns, a cancelling duplicate and an explicit zero.
+    m = sp.csr_matrix(([2.0, 3.0, -2.0, 0.0], [1, 0, 1, 0], [0, 3, 4]), shape=(2, 2))
+    ptr, indices, values = mode_pattern([m], 1)
+    assert m.nnz == 4
+    m.data[:] = 0
+    np.testing.assert_array_equal(ptr, [0, 1, 1])
+    np.testing.assert_array_equal(indices, [0])
+    np.testing.assert_array_equal(values, [[[3.0]]])
+    assert (ptr.dtype, indices.dtype, values.dtype) == (np.int64, np.int32, np.float64)
+
+
+def test_mode_pattern_aligns_full_and_partial_blocks():
+    from MCEq.operators.compiled import mode_pattern
+
+    full = sp.csr_matrix([[1.0, -2.0], [0.0, 3.0]])
+    partial = sp.csr_matrix([[0.0, 5.0], [0.0, 6.0]])
+    m = sp.block_diag([full, partial], format="csr")
+    ptr, cols, values = mode_pattern([m], 2)
+    np.testing.assert_array_equal(ptr, full.indptr)
+    np.testing.assert_array_equal(cols, full.indices)
+    np.testing.assert_array_equal(values, [[[1.0, -2.0, 3.0], [0.0, 5.0, 6.0]]])
+
+
+@pytest.mark.parametrize("row, col", [(0, 2), (3, 1)])
+def test_mode_pattern_detects_off_block_entries(row, col):
+    from MCEq.operators.compiled import mode_pattern
+
+    m = sp.csr_matrix(([1.0], ([row], [col])), shape=(4, 4))
+    assert mode_pattern([m], 2, slack=0.05) is None
+    with pytest.raises(ValueError, match="couples two angular modes"):
+        mode_pattern([m], 2)
 
 
 def test_compiled_operator_is_cached_by_identity():

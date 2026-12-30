@@ -103,6 +103,18 @@ def secant_coupling(sec_ops, schur=False):
 PATTERN_SLACK = 0.05
 
 
+def couples_modes(m, block_size):
+    """Whether a CSR entry connects different angular modes."""
+    if m.shape[0] == block_size:
+        return False
+    for start in range(0, m.shape[0], block_size):
+        stop = start + block_size
+        cols = m.indices[m.indptr[start] : m.indptr[stop]]
+        if cols.size and (cols.min() < start or cols.max() >= stop):
+            return True
+    return False
+
+
 def mode_pattern(mats, n_k, slack=None):
     """One CSR pattern for the ``n_k`` diagonal blocks of the sparse
     matrices ``mats``, block diagonal over ``n_k`` angular modes of ``N``
@@ -117,18 +129,26 @@ def mode_pattern(mats, n_k, slack=None):
     """
     dim = mats[0].shape[0]
     N = dim // n_k
+    single = n_k == 1 and len(mats) == 1
     canonical = []
     for m in mats:
-        m = sp.csr_matrix(m, dtype=np.float64)
+        m = sp.csr_matrix(m, dtype=np.float64, copy=single)
         m.sum_duplicates()
         m.eliminate_zeros()
-        if n_k > 1:
-            rows = np.repeat(np.arange(dim), np.diff(m.indptr))
-            if np.any(rows // N != m.indices // N):
-                if slack is not None:
-                    return None
-                raise ValueError("mode_pattern: an entry couples two angular modes")
+        if couples_modes(m, N):
+            if slack is not None:
+                return None
+            raise ValueError("mode_pattern: an entry couples two angular modes")
         canonical.append(m)
+
+    # A single 1D operator already is its own union, in CSR order.
+    if single:
+        m = canonical[0]
+        return (
+            np.ascontiguousarray(m.indptr, dtype=np.int64),
+            np.ascontiguousarray(m.indices, dtype=np.int32),
+            np.ascontiguousarray(m.data)[None, None, :],
+        )
 
     def block(m, k):
         lo, hi = m.indptr[k * N], m.indptr[(k + 1) * N]
@@ -154,6 +174,11 @@ def mode_pattern(mats, n_k, slack=None):
     values = np.zeros((len(mats), n_k, union.nnz))
     for i, part in enumerate(blocks):
         for k, b in enumerate(part):
+            # Every block is a sorted subset of the union. A full block
+            # already has all its entries in the right positions.
+            if b.nnz == union.nnz:
+                values[i, k] = b.data
+                continue
             pos = position_plus_one.multiply(abs(b).sign()).tocsr()
             pos.sum_duplicates()
             values[i, k, pos.data.astype(np.int64) - 1] = b.data

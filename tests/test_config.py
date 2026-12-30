@@ -195,12 +195,12 @@ def test_download_publishes_only_complete_file(tmp_path, monkeypatch, failure):
     [
         ({"MKL_NUM_THREADS": "3"}, 3),
         ({"OMP_NUM_THREADS": "5"}, 5),
-        ({}, None),  # no setting: min(16, available cpus)
+        ({}, None),  # use the default for this CPU
     ],
 )
 def test_default_thread_count_honours_the_environment(env, expected):
     """A ``*_NUM_THREADS`` set in the environment is the BLAS thread count
-    MCEq uses; without one it is ``min(16, cpus)``."""
+    MCEq uses. The default is capped at 16 performance cores."""
     import os
     import subprocess
     import sys
@@ -219,7 +219,7 @@ def test_default_thread_count_honours_the_environment(env, expected):
         check=True,
     ).stdout.strip()
     if expected is None:
-        expected = min(16, cfg._available_cpus())
+        expected = min(16, cfg._performance_core_count())
     assert int(out) == expected
 
 

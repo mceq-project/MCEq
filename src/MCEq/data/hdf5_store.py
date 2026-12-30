@@ -151,34 +151,28 @@ def unpack_channel(
     (``length`` already scaled by ``n_k`` in 2D). Returns ``(n_e, n_e)`` in 1D
     and ``(n_k, n_e, n_e)`` when ``is_2d``, also for ``n_k == 1``.
     """
-    if is_2d:
-        # The stored matrix is block-diagonal in the mode; cut each
-        # per-mode block directly from the sparse matrix.
-        channel_csr = csr_matrix(
-            (
-                mat_data[0, start : start + length],
-                mat_data[1, start : start + length],
-                indptr_row,
-            ),
-            shape=(dim_full, dim_full),
-        )
-        n_e_full = dim_full // n_k
-        n_e = max_idx - min_idx
-        tensor = np.empty((n_k, n_e, n_e), dtype=mat_data.dtype)
-        for ik in range(n_k):
-            lo = ik * n_e_full + min_idx
-            hi = ik * n_e_full + max_idx
-            tensor[ik] = channel_csr[lo:hi, lo:hi].toarray()
-        return tensor
-    return np.asarray(
-        (
-            csr_matrix(
-                (
-                    mat_data[0, start : start + length],
-                    mat_data[1, start : start + length],
-                    indptr_row,
-                ),
-                shape=(dim_full, dim_full),
-            )[cuts, min_idx:max_idx]
-        ).toarray()
-    )
+    values, columns = mat_data[:2, start : start + length]
+    channel = csr_matrix((values, columns, indptr_row), shape=(dim_full, dim_full))
+    if not is_2d:
+        if min_idx == 0 and max_idx == dim_full and cuts == slice(None):
+            return channel.toarray()
+        return channel[cuts, min_idx:max_idx].toarray()
+
+    # Stack the diagonal mode blocks vertically. Each mode keeps its rows,
+    # but its columns now start at energy bin zero. Densify only once.
+    width = dim_full // n_k
+    counts = np.diff(channel.indptr[::width])
+    offsets = np.arange(n_k, dtype=channel.indices.dtype) * width
+    local = channel.indices - np.repeat(offsets, counts)
+    # As with separate diagonal slices, ignore any off-block entries.
+    outside = (local < 0) | (local >= width)
+    if outside.any():
+        values = values.copy()
+        values[outside] = 0
+        local[outside] = 0
+    stacked = csr_matrix((values, local, channel.indptr), shape=(dim_full, width))
+    if min_idx or max_idx != width:
+        rows = (offsets[:, None] + np.arange(min_idx, max_idx)).ravel()
+        stacked = stacked[rows, min_idx:max_idx]
+    n_e = max_idx - min_idx
+    return stacked.toarray().reshape(n_k, n_e, n_e)
