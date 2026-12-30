@@ -76,6 +76,14 @@ def _dense(fn, op):
     return np.array(cols).T
 
 
+def test_imex_rejects_transfer_between_modes():
+    args, _ = _matrices(n_k=2)
+    int_m = args[0].tolil()
+    int_m[0, 2 * N_BINS] = 1.0
+    with pytest.raises(ValueError, match="int_m couples the angular modes"):
+        ImexOperator(int_m.tocsr(), *args[1:])
+
+
 @pytest.mark.parametrize("n_k", [1, 3])
 def test_split_explicit_is_hadronic(n_k):
     (int_m, _, _, light, species, *_), _ = _matrices(n_k)

@@ -168,3 +168,14 @@ def test_muon_rows_carry_the_database_rate(
         np.testing.assert_allclose(
             extra[:, lidx : lidx + dim], -rate, rtol=1e-6, atol=1e-30
         )
+
+
+def test_assembled_losses_precede_scattering(mceq_2d_with_scattering, monkeypatch):
+    """The sparse sum must match adding losses in the channel blocks first."""
+    monkeypatch.setattr(config, "muon_multiple_scattering", True)
+    builder = mceq_2d_with_scattering.matrix_builder
+    reference = builder._csr_from_blocks(builder.C_blocks, apply_muon_scattering=True)
+    assert builder.int_m.has_canonical_format
+    np.testing.assert_array_equal(builder.int_m.indptr, reference.indptr)
+    np.testing.assert_array_equal(builder.int_m.indices, reference.indices)
+    np.testing.assert_array_equal(builder.int_m.data, reference.data)

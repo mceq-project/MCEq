@@ -70,7 +70,7 @@ class MatrixBuilder:
         self.int_m_hadr = None
         #: the continuous-loss band of ``int_m`` (fp64)
         self.dEdx_band = None
-        self._contloss_bands, self._preband_blocks = {}, {}
+        self._contloss_bands = {}
         self._contloss_upwind_rows = {}
         self._construct_differential_operator()
 
@@ -101,7 +101,7 @@ class MatrixBuilder:
             f"Start filling matrices. Skip_decay_matrix = {skip_decay_matrix}",
         )
 
-        self._contloss_bands, self._preband_blocks = {}, {}
+        self._contloss_bands = {}
         self._contloss_upwind_rows = {}
         self._fill_matrices(skip_decay_matrix=skip_decay_matrix)
 
@@ -147,17 +147,24 @@ class MatrixBuilder:
                         self._contloss_upwind_rows[idx] = self._closure_rows_for(
                             parent.pdg_id
                         )
-                        self._preband_blocks[idx] = self.C_blocks[idx].copy()
-                        if self.is_2d:
-                            self.C_blocks[idx] += band[None, :, :]
-                        else:
-                            self.C_blocks[idx] += band
 
-        self.int_m = self._csr_from_blocks(self.C_blocks, apply_muon_scattering=True)
-        self.int_m_hadr = self._csr_from_blocks(
-            {**self.C_blocks, **self._preband_blocks}, apply_muon_scattering=True
-        )
+        # Assemble the large production blocks once. Keep the original order of
+        # additions (losses before scattering), including the cast after losses.
+        self.int_m_hadr = self._csr_from_blocks(self.C_blocks)
         self.dEdx_band = self._csr_from_bands()
+        self.int_m = (self.int_m_hadr + self.dEdx_band).astype(
+            config.floatlen, copy=False
+        )
+        self.int_m.eliminate_zeros()
+        for idx, band in self._contloss_bands.items():
+            self.C_blocks[idx] += band
+
+        if self.is_2d:
+            damping = self._csr_from_blocks({}, apply_muon_scattering=True)
+            if damping.nnz:
+                self.int_m += damping
+                self.int_m_hadr += damping
+
         # -I + D
 
         if not skip_decay_matrix or self.dec_m is None:
@@ -388,7 +395,7 @@ class MatrixBuilder:
         per_mode_csr = []
         for k in range(self.n_k if self.is_2d else 1):
             rows, cols, vals = [], [], []
-            for (c, p), d in iter(blocks.items()):
+            for (c, p), d in blocks.items():
                 rc, rp = self._pman.mceqidx2pref[c], self._pman.mceqidx2pref[p]
                 slab = d[k] if self.is_2d else d
                 if slab.shape != (rc.uidx - rc.lidx, rp.uidx - rp.lidx):
@@ -398,10 +405,12 @@ class MatrixBuilder:
                         + f"{_d}x{_d}, p={rp.name}:({rp.lidx},{rp.uidx}),"
                         + f" c={rc.name}:({rc.lidx},{rc.uidx})"
                     )
-                r, cc = np.nonzero(slab)
+                # A flat boolean scan avoids two passes over the float slab.
+                nz = np.flatnonzero(slab != 0)
+                r, cc = np.unravel_index(nz, slab.shape)
                 rows.append(r + rc.lidx)
                 cols.append(cc + rp.lidx)
-                vals.append(slab[r, cc])
+                vals.append(slab.ravel()[nz])
             for lidcs, damping in dampings if dampings and self.k_grid[k] != 0 else ():
                 for lidx in lidcs:
                     diag = np.arange(lidx, lidx + n_e)
@@ -411,7 +420,7 @@ class MatrixBuilder:
             if rows:
                 m = sp.coo_matrix(
                     (
-                        np.concatenate(vals).astype(config.floatlen),
+                        np.concatenate(vals, dtype=np.dtype(config.floatlen)),
                         (np.concatenate(rows), np.concatenate(cols)),
                     ),
                     shape=shape,
@@ -433,15 +442,14 @@ class MatrixBuilder:
         info(40, reclev * "\t", "entering with", p.name)
         for d in p.children:
             info(40, reclev * "\t", "following to", d.name)
-            if not d.is_resonance:
-                dprop = self._zero_mat()
-                dprop[:, :] = p.decay_dists[d][:, :]
-                propmat[(d.mceqidx, p_orig.mceqidx)] += dprop.dot(pprod_mat)
-                info(20, reclev * "\t", "\t terminating at", d.name)
+            # A direct decay has no preceding production matrix.
+            decay = np.asarray(p.decay_dists[d], dtype=np.dtype(config.floatlen))
+            product = decay if pprod_mat is None else decay @ pprod_mat
+            if d.is_resonance:
+                self._follow_chains(d, product, p_orig, propmat, reclev + 1)
             else:
-                dres = self._zero_mat()
-                dres[:, :] = p.decay_dists[d][:, :]
-                self._follow_chains(d, dres.dot(pprod_mat), p_orig, propmat, reclev + 1)
+                propmat[(d.mceqidx, p_orig.mceqidx)] += product
+                info(20, reclev * "\t", "\t terminating at", d.name)
 
     def _fill_matrices(self, skip_decay_matrix=False):
         """Generates the interaction and decay matrices from scratch."""
@@ -452,13 +460,7 @@ class MatrixBuilder:
             for p in self._pman.cascade_particles:
                 # Fill parts of the D matrix related to p as mother
                 if not p.is_stable and bool(p.children) and not p.is_tracking:
-                    self._follow_chains(
-                        p,
-                        np.diag(np.ones(self.dim)).astype(config.floatlen),
-                        p,
-                        self.D_blocks,
-                        reclev=0,
-                    )
+                    self._follow_chains(p, None, p, self.D_blocks)
                 else:
                     info(20, p.name, "stable or not added to D matrix")
 
@@ -471,8 +473,7 @@ class MatrixBuilder:
                     info(1, f"No interactions by {p.name} ({p.pdg_id}).")
                 continue
             for s in p.hadr_secondaries:
-                cmat = self._zero_mat()
-                cmat[:, :] = p.hadr_yields[s][:, :]
+                cmat = np.asarray(p.hadr_yields[s], dtype=np.dtype(config.floatlen))
                 if not s.is_resonance:
                     # s has its own state-vector slot.
                     self.C_blocks[(s.mceqidx, p.mceqidx)] += cmat

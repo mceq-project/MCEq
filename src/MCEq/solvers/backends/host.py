@@ -117,7 +117,7 @@ def _kernels():
 
 
 #: Nonzeros per row block of :class:`CsrApplyOff`.
-_BLOCK_NNZ = 16384
+_BLOCK_NNZ = 65536
 
 
 class CsrApplyOff:
@@ -147,11 +147,13 @@ class CsrApplyOff:
             (ptr, ind, np.ascontiguousarray(val, dtype=self.dtype))
             for ptr, ind, (val,) in patterns
         ]
-        # blocks of states with about _BLOCK_NNZ weighted entries (nonzeros of
-        # A and B plus one per row, over all modes), at least 256 blocks
+        # The kernel schedules each row block for every group of modes.
+        # Size blocks by one mode's work so more modes don't also shrink them.
         n = self.n_state
-        work = (self._csr[0][0] + self._csr[1][0] + np.arange(n + 1)) * n_k
-        nblk = int(min(n, max(256, work[-1] // _BLOCK_NNZ)))
+        work = self._csr[0][0] + self._csr[1][0] + np.arange(n + 1)
+        # Keep enough blocks for load balancing, especially for 1D batches.
+        min_blocks = max(1, int(config.threads), 128 // n_k)
+        nblk = int(min(n, max(min_blocks, work[-1] // _BLOCK_NNZ)))
         blk = np.searchsorted(work, np.linspace(0, work[-1], nblk + 1))
         blk[0], blk[-1] = 0, n
         self._blk = np.unique(blk).astype(np.intc)

@@ -134,6 +134,30 @@ def test_unpack_channel_2d_yields_the_mode_stack(hdf5_fixture_dbs):
         start += length
 
 
+def test_unpack_channel_2d_cuts_each_mode_independently():
+    """Unequal mode counts, an empty row and entries outside the diagonal blocks."""
+    from scipy.sparse import csr_matrix
+
+    matrix = np.arange(36, dtype=np.float32).reshape(6, 6)
+    matrix[1] = 0
+    matrix[3, 5] = 0
+    packed = csr_matrix(matrix)
+    got = unpack_channel(
+        np.vstack([packed.data, packed.indices]).astype(np.float32),
+        packed.indptr,
+        0,
+        packed.nnz,
+        dim_full=6,
+        is_2d=True,
+        n_k=2,
+        min_idx=1,
+        max_idx=3,
+        cuts=slice(1, 3),
+    )
+    assert got.dtype == matrix.dtype
+    np.testing.assert_array_equal(got, [matrix[1:3, 1:3], matrix[4:6, 4:6]])
+
+
 def test_unpack_channel_2d_with_one_mode_keeps_the_leading_axis(
     hdf5_fixture_dbs,
 ):

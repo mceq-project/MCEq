@@ -13,7 +13,7 @@ import scipy.sparse as sp
 from scipy.sparse.csgraph import connected_components
 
 from MCEq import config
-from MCEq.operators.compiled import mode_pattern
+from MCEq.operators.compiled import couples_modes, mode_pattern
 from MCEq.operators.legendre import backward_removal, dense_count
 from MCEq.solvers.backends import DerivativeProducts, cuda, make_spmm
 from MCEq.solvers.backends.host import left_matmul, parallel_slices, serial_dense_blas
@@ -57,9 +57,9 @@ def _offdiagonal(m, N, name):
     m = sp.csr_matrix(m)
     if not m.has_sorted_indices:
         m = m.sorted_indices()
-    rows = _rows(m)
-    if np.any(rows // N != m.indices // N):
+    if couples_modes(m, N):
         raise ValueError(f"ImexOperator: {name} couples the angular modes")
+    rows = _rows(m)
     return _restrict(m, (rows != m.indices) & (m.data != 0), rows)
 
 
